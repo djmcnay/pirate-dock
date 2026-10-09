@@ -86,6 +86,17 @@ def clean_title(stem: str) -> str:
         if t2.strip() and (t != t_quality_pre):
             t = t2.strip()
         # else: keep the number — bare final year IS a title (film "1984")
+    # Quality-tail strip can leave a dangling unbalanced "(" fragment from a
+    # "... (<year>) (<quality...>" name (real case: "The Odyssey (2026) (1080p
+    # AMZN WEB-DL x265 Celdra)" promoted as "The Odyssey (2026) ("), which then
+    # mangles the library folder. Drop trailing dangling-paren fragments, then
+    # re-strip the newly exposed trailing (year) so the folder builder does not
+    # append a duplicate "(2026)".
+    while re.search(r"\(\s*$", t):
+        t = t[:-1].rstrip()
+    m = re.search(r"\s*\((\d{4})\)\s*$", t)
+    if m:
+        t = t[:m.start()].strip()
     if not t or not re.search(r"[A-Za-z0-9]", t):       # loss guard
         t = stem.strip()
     return t
