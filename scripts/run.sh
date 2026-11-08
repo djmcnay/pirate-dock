@@ -130,14 +130,14 @@ for i in $(seq 1 60); do
 done
 
 # ── Configure NordVPN ─────────────────────────────────────────
-nordvpn set analytics disabled 2>&1 || true
+nordvpn set analytics off 2>&1 || true
 nordvpn set meshnet off 2>&1 || true
 nordvpn set killswitch on 2>&1 || true
 
 # ── Login ──────────────────────────────────────────────────────
 if [ -n "${NORDVPN_TOKEN:-}" ]; then
     echo "[vpn] Authenticating..."
-    nordvpn login --token "$NORDVPN_TOKEN" 2>&1 && echo "[vpn] Login OK." || echo "[vpn] Login FAILED."
+    printf "n\n" | nordvpn login --token "$NORDVPN_TOKEN" 2>&1 && echo "[vpn] Login OK." || echo "[vpn] Login FAILED."
 fi
 
 # ── Auto-whitelist Docker bridge so host can reach API / Jackett / xpra ─
@@ -145,19 +145,19 @@ if command -v ip >/dev/null 2>&1; then
     BRIDGE_SUBNET=$(ip -4 route | awk '/default/ {next} /docker0|br-/ {print $1}' | head -1)
     if [ -n "$BRIDGE_SUBNET" ] && [ "$BRIDGE_SUBNET" != "0.0.0.0/0" ] && [ "$BRIDGE_SUBNET" != "127.0.0.0/8" ]; then
         echo "[vpn] Whitelisting Docker subnet: $BRIDGE_SUBNET"
-        nordvpn whitelist add subnet "$BRIDGE_SUBNET" 2>&1 || true
+        nordvpn allowlist add subnet "$BRIDGE_SUBNET" 2>&1 || true
     else
         echo "[vpn] Fallback: whitelisting 172.16.0.0/12"
-        nordvpn whitelist add subnet 172.16.0.0/12 2>&1 || true
+        nordvpn allowlist add subnet 172.16.0.0/12 2>&1 || true
     fi
 else
-    nordvpn whitelist add subnet 172.16.0.0/12 2>&1 || true
+    nordvpn allowlist add subnet 172.16.0.0/12 2>&1 || true
 fi
-nordvpn whitelist add subnet 127.0.0.0/8 2>/dev/null || true
-nordvpn whitelist add port 9876 2>/dev/null || true
-nordvpn whitelist add port 9118 2>/dev/null || true
-nordvpn whitelist add port 6081 2>/dev/null || true
-nordvpn whitelist add port 9223 2>/dev/null || true
+nordvpn allowlist add subnet 127.0.0.0/8 2>/dev/null || true
+nordvpn allowlist add port 9876 2>/dev/null || true
+nordvpn allowlist add port 9118 2>/dev/null || true
+nordvpn allowlist add port 6081 2>/dev/null || true
+nordvpn allowlist add port 9223 2>/dev/null || true
 
 watchdog_jackett() {
     local restart_count=0
@@ -200,10 +200,21 @@ GROUP="${NORDVPN_GROUP:-P2P}"
 TECH="${NORDVPN_TECHNOLOGY:-NordLynx}"
 COUNTRY="${NORDVPN_COUNTRY:-${CONNECT:-South_Africa}}"
 VPN_UP=0
-nordvpn set technology "$TECH" 2>&1 || true
+case "$(printf '%s' "$TECH" | tr '[:upper:]' '[:lower:]')" in
+    nordlynx)      PROTOCOL=nordlynx ;;
+    openvpn+udp)   PROTOCOL=openvpn_udp ;;
+    openvpn+tcp)   PROTOCOL=openvpn_tcp ;;
+    *)             PROTOCOL=nordlynx ;;
+esac
+echo "[vpn] Setting protocol: $PROTOCOL"
+nordvpn set protocol "$PROTOCOL" 2>&1 || true
+CONNECT_ARGS=()
+if [ -n "$GROUP" ] && [ "$(printf '%s' "$GROUP" | tr '[:upper:]' '[:lower:]')" != "p2p" ]; then
+    CONNECT_ARGS=(--group "$GROUP")
+fi
 for attempt in 1 2 3; do
     echo "[vpn] Connect attempt ${attempt} -> $COUNTRY ($GROUP)..."
-    if nordvpn connect --group "$GROUP" "$COUNTRY" 2>&1; then
+    if nordvpn connect "${CONNECT_ARGS[@]}" "$COUNTRY" 2>&1; then
         for i in $(seq 1 20); do
             if nordvpn status 2>&1 | grep -q "Connected"; then
                 VPN_UP=1

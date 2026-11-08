@@ -10,6 +10,9 @@ ENV HOME=/root \
     JACKETT_PORT=9118 \
     DISPLAY=:1
 
+# ── NordVPN CLI (upgrade pre-installed 3.16.2 to current 6.x) ──
+RUN apt-get update && apt-get install -y --no-install-recommends nordvpn && apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # ── System deps ───────────────────────────────────────────────
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates iptables iproute2 procps \
