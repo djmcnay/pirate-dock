@@ -52,6 +52,7 @@ JF_AUTH_FILE = Path("/tmp/jf-auth-header.txt")
 
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".webm", ".mov", ".wmv", ".ts", ".m4v"}
 BOOK_EXTS = {".epub", ".pdf", ".mobi", ".azw3", ".azw"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 # torrent-site droppings — disposable once the item is verified
 JUNK_SIDECAR_RE = re.compile(r"(?i)torrent\s+downloaded\s+from|uindex\.org")
 
@@ -250,6 +251,7 @@ def validate_media(path: Path) -> tuple[str, str]:
 # Add a line here ONLY when David asks for an item to be left in the dock.
 SKIP_PATTERNS = [
     "padella",  # book — reported only, Mac delivery manual
+    "odyssey",  # TEMP HOLD 2026-11-28: runtime-gate The Odyssey (2026) release before promote; remove after verification
 ]
 
 
@@ -547,6 +549,13 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
     st = state.setdefault(name, {})
     stage = st.get("stage")
 
+    if item.is_file() and item.suffix.lower() in IMAGE_EXTS:
+        if stage != "artefact-ignored":
+            log(f"ignored non-media artefact: {name}")
+            st.update(stage="artefact-ignored", at=time.time())
+            save_state(state)
+        return
+
     # In-flight items return BEFORE the source-change reset: bytes under an
     # active download always differ, and resetting terminal state mid-download
     # just burns AV/decode cycles and spams the log. Source-change
@@ -565,7 +574,8 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
     # terminal, so the next pass re-scans automatically without --force.
     if stage in ("done", "book-noted", "skipped", "format-failed",
                  "malware-detected", "scan-failed", "decode-failed",
-                 "promote-failed", "skipped-no-video", "superseded-duplicate"):
+                 "promote-failed", "skipped-no-video", "superseded-duplicate",
+                 "artefact-ignored"):
         return
 
     if item.suffix.lower() in BOOK_EXTS:
@@ -731,7 +741,7 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
 # completion journal; "promoted" is the resumable record of a rc=0 promote.
 REAPABLE_STAGES = ("format-failed", "malware-detected", "scan-failed",
                    SCAN_LIMIT_STAGE, "decode-failed", "promote-failed",
-                   "skipped-no-video", None)  # None = no-stage ghost
+                   "skipped-no-video", "artefact-ignored", None)  # None = no-stage ghost
 
 
 def reap_stale_states(state: dict, dock: Path = DOCK) -> int:
