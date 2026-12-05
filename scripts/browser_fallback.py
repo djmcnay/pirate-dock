@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 DOWNLOAD_DIR = Path("/downloads")
+SCREENSHOT_DIR = DOWNLOAD_DIR / ".screenshots"
 DISPLAY_URL = os.environ.get(
     "DISPLAY_URL",
     "https://araminta.taild3f7b9.ts.net/pirate/vnc_lite.html?path=pirate%2F",
@@ -321,7 +322,8 @@ async def browser_navigate(
                     state = await _detect_state(page)
 
             # Screenshot
-            screenshot_path = DOWNLOAD_DIR / f"navigate_{md5}.png"
+            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            screenshot_path = SCREENSHOT_DIR / f"navigate_{md5}.png"
             await page.screenshot(path=str(screenshot_path), full_page=True)
             result["screenshot_path"] = str(screenshot_path)
             screenshot_b64 = _screenshot_b64(str(screenshot_path))
@@ -415,7 +417,8 @@ async def browser_wait_for_change(
             result["initial_url"] = initial_url
             result["final_url"] = page.url
 
-            screenshot_path = DOWNLOAD_DIR / f"waited_{md5}.png"
+            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+            screenshot_path = SCREENSHOT_DIR / f"waited_{md5}.png"
             await page.screenshot(path=str(screenshot_path))
             result["screenshot_path"] = str(screenshot_path)
             screenshot_b64 = _screenshot_b64(str(screenshot_path))
@@ -537,7 +540,8 @@ async def browser_extract_download(
 
             # ── Phase 4: hCaptcha — can't auto-solve, return to caller ──
             if state["state"] == "captcha_visual":
-                screenshot_path = DOWNLOAD_DIR / f"captcha_{md5}.png"
+                SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                screenshot_path = SCREENSHOT_DIR / f"captcha_{md5}.png"
                 await page.screenshot(path=str(screenshot_path))
                 return {
                     **result,
@@ -594,7 +598,8 @@ async def browser_extract_download(
                     continue
 
             if not token_url:
-                screenshot_path = DOWNLOAD_DIR / f"stuck_{md5}.png"
+                SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                screenshot_path = SCREENSHOT_DIR / f"stuck_{md5}.png"
                 await page.screenshot(path=str(screenshot_path))
                 return {
                     **result,

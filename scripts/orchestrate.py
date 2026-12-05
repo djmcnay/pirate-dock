@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 DOWNLOAD_DIR = Path("/downloads")
+SCREENSHOT_DIR = DOWNLOAD_DIR / ".screenshots"
 DISPLAY_URL = os.environ.get(
     "DISPLAY_URL",
     "https://araminta.taild3f7b9.ts.net/pirate/vnc_lite.html?path=pirate%2F",
@@ -287,7 +288,8 @@ async def orchestrate_download(
                 
                 # Phase 3: If captcha, return to caller
                 if state["state"] in ("captcha_visual", "ddos_guard_js", "ddos_guard_manual"):
-                    screenshot_path = DOWNLOAD_DIR / f"orchestrate_{md5}.png"
+                    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                    screenshot_path = SCREENSHOT_DIR / f"orchestrate_{md5}.png"
                     await page.screenshot(path=str(screenshot_path))
                     return {
                         **result,
@@ -319,7 +321,8 @@ async def orchestrate_download(
                     pass
 
             if not token_url:
-                screenshot_path = DOWNLOAD_DIR / f"orchestrate_stuck_{md5}.png"
+                SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                screenshot_path = SCREENSHOT_DIR / f"orchestrate_stuck_{md5}.png"
                 await page.screenshot(path=str(screenshot_path))
                 return {
                     **result,
