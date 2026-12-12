@@ -1,0 +1,47 @@
+# Pi-hole, mode D2 (VERDICT R3): the system dnsmasq on wlan1 keeps DHCP and
+# forwards every query to Pi-hole on 127.0.0.1:5335.
+#
+# Phase 1 upstream: Quad9 over the physical uplink.
+# Phase 2 (P2, after the 7-day gluetun soak): change FTLCONF_dns_upstreams to
+# 192.168.99.2#53 (gluetun's DoT resolver over the veth) and recreate.
+#
+# Image: pinned by digest. morning/07-pihole-d2.sh resolves pihole/pihole:latest
+# once and records PIHOLE_IMAGE in /etc/bouldersway-ops/images.env.
+# The admin password lives only in /etc/bouldersway-ops/pihole.env (600).
+#
+# The web UI is published on the Tailscale address only. Docker refuses to
+# start a container whose published address does not exist yet, so M7 sets
+# net.ipv4.ip_nonlocal_bind=1; otherwise a boot where dockerd beats
+# tailscaled would leave Pi-hole down, and AP DNS with it.
+#
+# Validate on a workstation:
+#   PIHOLE_ENV_FILE=/dev/null PIHOLE_IMAGE=pihole/pihole:latest \
+#     docker compose -f pihole/compose.yml config -q
+name: bouldersway-pihole
+
+services:
+  pihole:
+    image: ${PIHOLE_IMAGE:?PIHOLE_IMAGE is set in /etc/bouldersway-ops/images.env by morning/07}
+    container_name: pihole
+    restart: unless-stopped
+    env_file:
+      - path: ${PIHOLE_ENV_FILE:-/etc/bouldersway-ops/pihole.env}
+        required: true
+    environment:
+      FTLCONF_dns_upstreams: "9.9.9.9;149.112.112.112"
+      # Bridge networking: queries arrive from the docker gateway, so listen
+      # on all interfaces inside the container.
+      FTLCONF_dns_listeningMode: "all"
+      # Short query-log retention.
+      FTLCONF_database_maxDBdays: "7"
+    ports:
+      - "127.0.0.1:5335:53/tcp"
+      - "127.0.0.1:5335:53/udp"
+      - "100.92.121.38:80:80/tcp"
+    volumes:
+      - pihole-etc:/etc/pihole
+      - /etc/localtime:/etc/localtime:ro
+    mem_limit: 256m
+
+volumes:
+  pihole-etc:
