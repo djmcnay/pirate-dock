@@ -1,0 +1,18 @@
+# Secrets never enter this repo. Real values live on the Pi in
+# /etc/bouldersway-ops/ (root, mode 600).
+.env
+*.env
+!*.env.example
+!jellyfin/default.env
+*.key
+*.pem
+*token*
+*secret*
+*.secrets.tar*
+gluetun.env
+pihole.env
+
+# Local build noise
+claude-build.log
+*.swp
+.DS_Store

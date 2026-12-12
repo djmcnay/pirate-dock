@@ -1,0 +1,10 @@
+# Enabled in M14 (see RUNBOOK.md). Output goes to the journal:
+#   journalctl -u bouldersway-healthcheck -n 50
+[Unit]
+Description=bouldersway: local health check
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash /usr/local/lib/bouldersway-ops/health/healthcheck.sh
+Nice=10

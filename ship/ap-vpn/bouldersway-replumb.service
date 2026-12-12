@@ -1,0 +1,21 @@
+# Re-plumb hook (VERDICT R5.2). Installed by morning/06-ap-swap.sh.
+# Runs ap-vpn/replumb-watch.sh from the root-owned copy of this repo in
+# /usr/local/lib/bouldersway-ops (never from a user-writable home directory).
+# See the header of replumb-watch.sh for why this is a docker-events watcher
+# and not a .path unit.
+[Unit]
+Description=bouldersway: re-plumb the AP veth into gluetun on every gluetun start
+After=docker.service network-online.target
+Wants=docker.service
+# No PartOf=docker.service: if dockerd stops, the event stream ends, this
+# unit exits and Restart=always brings it back once dockerd is up again.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env bash /usr/local/lib/bouldersway-ops/ap-vpn/replumb-watch.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
