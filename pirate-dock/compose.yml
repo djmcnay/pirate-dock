@@ -1,0 +1,46 @@
+# pirate-dock on bouldersway: joins gluetun's network namespace (M11).
+#
+# The Nord tunnel is gluetun's - it is the single VPN client on this host
+# (VERDICT R2). This project therefore publishes NO ports of its own:
+# gluetun's compose publishes 127.0.0.1:9876 (pirate-dock FastAPI) and
+# 127.0.0.1:9118 (Jackett), which arrive here through the shared netns.
+#
+# EXTERNAL_VPN=1 makes run.sh skip all NordVPN setup/connect and makes
+# server.py probe egress for /status instead of calling nordvpn.
+# DISPLAY_STACK=0 skips Xvfb/x11vnc/websockify and persistent Chromium:
+# this is a 2 GB host also running Jellyfin, and torrent downloads do not
+# need the captcha display stack.
+#
+# Downloads live on the NVMe: /srv/jellyfin is the mount point of
+# /dev/nvme0n1p1 (ext4, 916G). They are transient (promote, then delete).
+#
+# Build context is the dock repo checkout - the single source of the code:
+#   sudo docker compose -f ~/bouldersway-ops/pirate-dock/compose.yml build
+# Requires the gluetun container to exist (start bouldersway-vpn first).
+name: pirate-dock
+
+services:
+  pirate-dock:
+    build:
+      context: /home/bouldersway/GitHub/pirate-dock
+      dockerfile: Dockerfile
+    image: pirate-dock:local
+    container_name: pirate-dock
+    network_mode: "container:gluetun"
+    restart: "no"
+    environment:
+      - EXTERNAL_VPN=1
+      - DISPLAY_STACK=0
+      - JACKETT_PORT=9118
+      - HOME=/root
+      - XDG_CONFIG_HOME=/root/.config
+      - XDG_DATA_HOME=/root/.local/share
+    volumes:
+      - /srv/jellyfin/pirate-dock/downloads:/downloads
+      - pirate-dock-data:/data
+      # s6 in this image strips environment variables before run.sh runs, so
+      # the mode switches arrive through the .env file run.sh loads itself.
+      - ./env:/app/.env:ro
+
+volumes:
+  pirate-dock-data:
