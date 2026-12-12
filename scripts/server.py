@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import quote, unquote_plus
+import urllib.request
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -56,6 +57,9 @@ JACKETT_PORT = int(os.getenv("JACKETT_PORT", "9118"))  # We pass --Port 9118 to 
 JACKETT_BIN = "/opt/jackett/jackett"
 JACKETT_API_KEY = os.getenv("JACKETT_API_KEY", "")  # Set after Jackett first run
 DEFAULT_TORRENT_CATEGORIES = os.getenv("TORRENT_CATEGORIES", "2000,5000")
+# External-VPN mode: 1 = tunnel is provided by a shared (gluetun) namespace,
+# so NordVPN must not be called at all; probe egress instead of local status.
+EXTERNAL_VPN = os.getenv("EXTERNAL_VPN", "0") == "1"
 DOWNLOAD_PROCESSES: dict[int, subprocess.Popen] = {}
 TORRENT_STATUS_FILE = DATA_DIR / "torrent-status-jobs.json"
 
@@ -148,7 +152,30 @@ def _nordvpn(*args: str) -> str:
     )
     return (r.stdout + r.stderr).strip()
 
+def _vpn_egress_probe() -> dict:
+    """Fetch the egress IP/country when the tunnel is external (gluetun)."""
+    with urllib.request.urlopen("https://ipinfo.io/json", timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
 def vpn_status() -> dict:
+    if EXTERNAL_VPN:
+        try:
+            data = _vpn_egress_probe()
+            ip = str(data.get("ip") or "")
+            country = str(data.get("country") or "")
+            return {
+                "connected": True,
+                "ip": ip,
+                "country": country,
+                "raw": f"external vpn (gluetun): {ip} {country}",
+            }
+        except Exception as e:
+            return {
+                "connected": False,
+                "ip": "",
+                "country": "",
+                "raw": f"external vpn (gluetun): egress probe failed: {e}",
+            }
     out = _nordvpn("status")
     connected = "Connected" in out
     ip = ""
@@ -257,6 +284,11 @@ async def get_status():
 
 @app.post("/vpn/connect")
 async def vpn_connect(req: VpnConnectRequest):
+    if EXTERNAL_VPN:
+        raise HTTPException(
+            status_code=409,
+            detail="VPN is managed externally by gluetun; this endpoint is disabled.",
+        )
     if req.server:
         server = _validate_nordvpn_value(req.server, "server")
         result = _nordvpn("connect", server)
@@ -267,6 +299,11 @@ async def vpn_connect(req: VpnConnectRequest):
 
 @app.post("/vpn/disconnect")
 async def vpn_disconnect():
+    if EXTERNAL_VPN:
+        raise HTTPException(
+            status_code=409,
+            detail="VPN is managed externally by gluetun; this endpoint is disabled.",
+        )
     return {"result": _nordvpn("disconnect")}
 
 # ── Anna's Archive — Search ──────────────────────────────────
