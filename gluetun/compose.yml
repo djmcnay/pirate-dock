@@ -1,0 +1,70 @@
+# gluetun: the single Nord client on bouldersway (VERDICT R2).
+#
+# AP clients reach this container over the veth bldhost <-> bldvpn that
+# ap-vpn/plumb.sh creates after every start. pirate-dock services join this
+# netns with network_mode (service:gluetun in the same project, or
+# container:gluetun from a separate project).
+#
+# Image: pinned by digest. morning/05-gluetun-proof.sh resolves the tag below
+# to a digest once and records GLUETUN_IMAGE in /etc/bouldersway-ops/images.env,
+# which every compose call passes with --env-file.
+#   Reference tag used for the first pin: qmcgaw/gluetun:v3.40.0
+#   Check env names and the post-rules path against that version's wiki
+#   before M5 (VERDICT R2 asks for this).
+#
+# Secrets: WIREGUARD_PRIVATE_KEY and SERVER_COUNTRIES live only in the
+# root-only env file (mode 600) written by morning/05. See .env.example.
+#
+# Validate on a workstation without secrets:
+#   GLUETUN_ENV_FILE=gluetun/.env.example GLUETUN_IMAGE=qmcgaw/gluetun:v3.40.0 \
+#     docker compose -f gluetun/compose.yml config -q
+name: bouldersway-vpn
+
+services:
+  gluetun:
+    image: ${GLUETUN_IMAGE:?GLUETUN_IMAGE is set in /etc/bouldersway-ops/images.env by morning/05}
+    container_name: gluetun
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - path: ${GLUETUN_ENV_FILE:-/etc/bouldersway-ops/gluetun.env}
+        required: true
+    environment:
+      VPN_SERVICE_PROVIDER: nordvpn
+      VPN_TYPE: wireguard
+      # Interface name the post-rules and plumb.sh refer to.
+      VPN_INTERFACE: tun0
+      # Return traffic for the AP and the veth. plumb.sh also installs a
+      # netns rule (table 199) so replies to the AP leave by the veth, not
+      # by the container's docker bridge.
+      FIREWALL_OUTBOUND_SUBNETS: 192.168.27.0/24,192.168.99.0/30
+      # The gluetun firewall is on by default in this version; it is not
+      # switched off anywhere. DNS over TLS inside the tunnel is the default
+      # resolver and is what Pi-hole phase 2 will use (VERDICT R3).
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "2"
+      # IPv6 off inside the tunnel netns (VERDICT: IPv6 unanimous).
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    volumes:
+      # AP forward, masquerade and fail-closed rules, run by gluetun after it
+      # sets up its own firewall.
+      - ./post-rules.txt:/iptables/post-rules.txt:ro
+      - gluetun-data:/gluetun
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      # Published ports for pirate-dock (M11). Bound to loopback, never
+      # 0.0.0.0. The Tailscale address is not used here because Docker fails
+      # to start a container whose published address is not yet up, and
+      # tailscaled may not have 100.92.121.38 when dockerd starts at boot.
+      # Reach these over Tailscale with ssh -L or "tailscale serve".
+      - "127.0.0.1:9876:9876/tcp"   # pirate-dock FastAPI
+      - "127.0.0.1:9118:9118/tcp"   # Jackett
+    mem_limit: 256m
+
+volumes:
+  gluetun-data:
