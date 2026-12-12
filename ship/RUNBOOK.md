@@ -214,6 +214,9 @@ All commands below run on the Pi from `~/bouldersway-ops`, with sudo
 ## M14: timers (by hand)
 
 - **Gate:** M13 passed.
+- **Status 12 Dec 2026:** not yet done. `bouldersway-healthcheck.*` is not
+  installed (`systemctl` returns not-found), so there is no root-run health
+  report and an unprivileged agent has no docker visibility.
 - **Command:**
   ```bash
   sudo rsync -a --delete --exclude .git --chown=root:root ~/bouldersway-ops/ /usr/local/lib/bouldersway-ops/

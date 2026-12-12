@@ -20,6 +20,17 @@ before any download.
 | Storage | 1 TB NVMe at /srv/jellyfin (media in /srv/jellyfin/media) |
 | Swap | zram0 via rpi-swap (already active) |
 
+## Agent access
+
+The ship's agent (Captain Flint, Hermes profile `flint` on araminta) logs in
+as `bouldersway@100.92.121.38` with the araminta account key
+(`~/.ssh/id_ed25519`, ed25519 `SHA256:5rSkGlUJaQnvlkwmkn55zp0qF0SAoyyHbBJx+vfZDes`,
+authorized_keys comment `captain-flint@araminta`). Pin the host key: ed25519
+`SHA256:5FXX1s8kcX8jIBz+jj34jOn7cYgoUY+gmSILt/ByhY4` (the Mac keeps it under
+HostKeyAlias 192.168.0.25). The account is not in the docker group and sudo
+asks for a password, so an agent reads container state only through the
+root-run healthcheck unit (M14).
+
 ## Target design (VERDICT summary)
 
 - One **gluetun** container (Nord, WireGuard) is the only VPN client.
