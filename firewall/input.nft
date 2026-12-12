@@ -1,0 +1,53 @@
+#!/usr/sbin/nft -f
+# firewall/input.nft: default-deny host INPUT with named exceptions
+# (VERDICT PLAN_v1 "Host firewall"). Template: firewall/apply-with-rollback.sh
+# fills the @...@ placeholders from values discovered at run time and loads
+# it with a timed rollback.
+#
+# Own table, so Docker's and Tailscale's rules are never flushed or edited.
+# Only INPUT is filtered here. FORWARD for the AP is ap-vpn/plumb.sh's job.
+#
+# Placeholders:
+#   @LAN_IF@        uplink interface (wlan0)
+#   @LAN_NET@       uplink subnet, from the kernel route on @LAN_IF@
+#   @AP_IF@         AP interface (wlan1)
+#   @TS_PORT@       tailscaled's UDP listen port, from ss
+#   @JELLYFIN_LAN@  "accept" if the Fire TV reaches Jellyfin over the house
+#                   LAN, otherwise "drop" (open question for the principal)
+
+table inet bouldersway_input
+delete table inet bouldersway_input
+
+table inet bouldersway_input {
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    iif "lo" accept
+    ct state invalid drop
+    ct state established,related accept
+
+    # ICMP: ping, PMTU, and IPv6 neighbour discovery
+    meta l4proto icmp accept
+    meta l4proto ipv6-icmp accept
+
+    # Management plane: everything from the tailnet (Tailscale ACLs apply),
+    # and tailscaled's direct-connection port on the uplink.
+    iifname "tailscale0" accept
+    iifname "@LAN_IF@" udp dport @TS_PORT@ accept
+
+    # SSH from the house LAN only
+    iifname "@LAN_IF@" ip saddr @LAN_NET@ tcp dport 22 accept
+
+    # AP gateway services: DHCP, DNS, Jellyfin and its client discovery
+    iifname "@AP_IF@" udp dport 67 accept
+    iifname "@AP_IF@" meta l4proto { tcp, udp } th dport 53 accept
+    iifname "@AP_IF@" tcp dport 8096 accept
+    iifname "@AP_IF@" udp dport 7359 accept
+
+    # Jellyfin on the house LAN (Fire TV answer)
+    iifname "@LAN_IF@" ip saddr @LAN_NET@ tcp dport 8096 @JELLYFIN_LAN@
+    iifname "@LAN_IF@" ip saddr @LAN_NET@ udp dport 7359 @JELLYFIN_LAN@
+
+    limit rate 6/minute log prefix "bw-input-drop: " level info
+  }
+}

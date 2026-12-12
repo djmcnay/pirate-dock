@@ -1,0 +1,18 @@
+# Installed by firewall/apply-with-rollback.sh --confirm only.
+# Loads the confirmed, rendered host INPUT ruleset early at boot. It only
+# owns table inet bouldersway_input; it never flushes other tables.
+[Unit]
+Description=bouldersway: host INPUT firewall
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/bouldersway-ops/input.nft
+ExecStop=/usr/sbin/nft delete table inet bouldersway_input
+
+[Install]
+WantedBy=sysinit.target
