@@ -159,6 +159,22 @@ ORIGINAL_EXTERNAL_VPN = srv.EXTERNAL_VPN
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
+def test_00_default_is_false():
+    """Module default: with EXTERNAL_VPN unset, the import yields False."""
+    saved_env = os.environ.pop("EXTERNAL_VPN", None)
+    saved_module = sys.modules.get("pirate_server")
+    try:
+        fresh = load_server()
+        value = fresh.EXTERNAL_VPN
+    finally:
+        if saved_env is not None:
+            os.environ["EXTERNAL_VPN"] = saved_env
+        if saved_module is not None:
+            sys.modules["pirate_server"] = saved_module
+
+    check("default_external_vpn_false", value is False, f"EXTERNAL_VPN={value!r}")
+
+
 def test_01_external_probe_success():
     """External mode: egress probe supplies ip/country, nordvpn is untouched."""
     srv.EXTERNAL_VPN = True
@@ -278,6 +294,7 @@ if __name__ == "__main__":
     print(f"# external-vpn tests - {datetime.datetime.now().isoformat()}")
 
     for test in (
+        test_00_default_is_false,
         test_01_external_probe_success,
         test_02_external_probe_failure,
         test_03_external_endpoints_disabled,
