@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# ship/vpn/bouldersway-vpn: the single privileged VPN helper on bouldersway.
+#
+# Installed by ops as /usr/local/bin/bouldersway-vpn (root:root, mode 0755)
+# and named in /etc/sudoers.d/bouldersway-vpn as the one NOPASSWD command for
+# the unprivileged user bouldersway. It is the only supported way for that
+# user to read VPN status, change the NordVPN exit country, or bounce the
+# tunnel.
+#
+# It never uses the compose file in the user home, which bouldersway can edit.
+# Everything it reads is root-owned state:
+#   /usr/local/lib/bouldersway-ops/gluetun/compose.yml  compose copy (root:root)
+#   /etc/bouldersway-ops/gluetun.env                    secrets, mode 600
+#   /etc/bouldersway-ops/images.env                     GLUETUN_IMAGE pin
+# Egress is reported by the dock status API on loopback, 127.0.0.1:9876.
+#
+# Because sudo runs this as root, every argument is checked here and no
+# path, command or file outside the list above can be chosen by the caller.
+# A country name is letters, spaces and hyphens only, so it cannot look like
+# an option or carry shell syntax.
+#
+# Usage:
+#   sudo bouldersway-vpn status
+#   sudo bouldersway-vpn country "Netherlands"
+#   sudo bouldersway-vpn restart
+#
+# Validate after copying: bash -n and shellcheck -x -S warning.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+COMPOSE=/usr/local/lib/bouldersway-ops/gluetun/compose.yml
+ENV_FILE=/etc/bouldersway-ops/gluetun.env
+IMAGES_ENV=/etc/bouldersway-ops/images.env
+DOCKER=/usr/bin/docker
+STATUS_URL=http://127.0.0.1:9876/status
+CONTAINER=gluetun
+HEALTH_TIMEOUT=90
+HEALTH_INTERVAL=3
+# Letters, spaces and hyphens only, at most 41 characters, starts with a letter.
+COUNTRY_RE='^[A-Za-z][A-Za-z -]{0,40}$'
+
+TMPFILE=
+
+cleanup() {
+  if [[ -n $TMPFILE && -f $TMPFILE ]]; then
+    rm -f "$TMPFILE"
+  fi
+}
+trap cleanup EXIT
+
+die() {
+  local rc=$1
+  shift
+  printf 'bouldersway-vpn: %s\n' "$*" >&2
+  exit "$rc"
+}
+
+usage() {
+  cat <<'EOF'
+usage: bouldersway-vpn status
+       bouldersway-vpn country "<Country Name>"
+       bouldersway-vpn restart
+
+  status                      print the tunnel egress and docker health
+  country "<Country Name>"    set the NordVPN exit country, then recreate
+  restart                     recreate the tunnel and wait for healthy
+
+The country name takes letters, spaces and hyphens only, for example
+"Netherlands", "United States" or "United-Kingdom".
+EOF
+}
+
+# Docker health of the tunnel, or a plain word when docker cannot answer.
+docker_health() {
+  local h
+  if h=$("$DOCKER" inspect --format '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null) &&
+    [[ -n $h ]]; then
+    case $h in
+      '<no value>') printf 'no healthcheck defined' ;;
+      *) printf '%s' "$h" ;;
+    esac
+  else
+    printf 'unavailable'
+  fi
+}
+
+# connected=<bool> ip=<ip> country=<code> from the dock status API.
+print_connected_line() {
+  local raw parsed
+  raw=$(curl -s -m 10 "$STATUS_URL" || true)
+  if [[ -z $raw ]]; then
+    printf 'connected=unknown ip=unknown country=unknown\n'
+    printf 'note: the dock status API at %s did not answer\n' "$STATUS_URL"
+    return 0
+  fi
+  if parsed=$(printf '%s' "$raw" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+
+def show(key):
+    value = data.get(key)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "unknown"
+    return str(value)
+
+print("connected=%s ip=%s country=%s"
+      % (show("connected"), show("ip"), show("country")))
+' 2>/dev/null) && [[ -n $parsed ]]; then
+    printf '%s\n' "$parsed"
+    return 0
+  fi
+  printf 'connected=unknown ip=unknown country=unknown\n'
+  printf 'note: could not parse the status API response; raw JSON follows\n'
+  printf '%s\n' "$raw"
+}
+
+cmd_status() {
+  local health
+  print_connected_line
+  health=$(docker_health)
+  printf 'docker_health=%s\n' "$health"
+}
+
+# Recreate gluetun from the root-owned compose copy and wait for healthy.
+recreate_and_wait() {
+  local deadline health last
+  printf 'recreating %s from %s\n' "$CONTAINER" "$COMPOSE"
+  if ! "$DOCKER" compose -f "$COMPOSE" --env-file "$IMAGES_ENV" \
+    up -d --force-recreate "$CONTAINER"; then
+    die 1 "docker compose could not recreate $CONTAINER; the tunnel is down until this is fixed"
+  fi
+  printf 'waiting up to %ss for %s to report healthy\n' \
+    "$HEALTH_TIMEOUT" "$CONTAINER"
+  deadline=$((SECONDS + HEALTH_TIMEOUT))
+  last=
+  while (( SECONDS < deadline )); do
+    health=$(docker_health)
+    if [[ $health != "$last" ]]; then
+      printf 'health=%s\n' "$health"
+      last=$health
+    fi
+    if [[ $health == healthy ]]; then
+      print_connected_line
+      return 0
+    fi
+    sleep "$HEALTH_INTERVAL"
+  done
+  printf '%s did not report healthy within %ss (last health=%s); last 20 log lines:\n' \
+    "$CONTAINER" "$HEALTH_TIMEOUT" "${last:-unknown}" >&2
+  "$DOCKER" logs "$CONTAINER" 2>&1 | tail -20 >&2 || true
+  die 1 "health check timed out; the tunnel may still be down, check the logs above"
+}
+
+cmd_country() {
+  local name old
+  if (( $# != 1 )); then
+    die 2 'usage: bouldersway-vpn country "<Country Name>"'
+  fi
+  name=$1
+  if [[ ! $name =~ $COUNTRY_RE ]]; then
+    die 2 'invalid country name: use letters, spaces and hyphens only, starting with a letter, 41 characters at most'
+  fi
+  if [[ ! -f $ENV_FILE ]]; then
+    die 1 "missing $ENV_FILE; run the ops install first"
+  fi
+  if ! grep -q '^SERVER_COUNTRIES=' "$ENV_FILE"; then
+    die 1 "$ENV_FILE has no line starting SERVER_COUNTRIES=; refusing to rewrite it"
+  fi
+  old=$(awk '/^SERVER_COUNTRIES=/ { sub(/^SERVER_COUNTRIES=/, ""); print; exit }' "$ENV_FILE") ||
+    die 1 "could not read $ENV_FILE"
+  if ! TMPFILE=$(mktemp "$(dirname "$ENV_FILE")/.gluetun.env.XXXXXX"); then
+    die 1 "cannot write a temp file next to $ENV_FILE"
+  fi
+  if ! awk -v country="$name" '
+    /^SERVER_COUNTRIES=/ { printf "SERVER_COUNTRIES=%s\n", country; found = 1; next }
+    { print }
+    END { if (!found) exit 3 }
+  ' "$ENV_FILE" > "$TMPFILE"; then
+    die 1 "could not rewrite $ENV_FILE; it is unchanged"
+  fi
+  chmod 600 "$TMPFILE"
+  chown root:root "$TMPFILE"
+  mv -f "$TMPFILE" "$ENV_FILE"
+  TMPFILE=
+  printf 'old SERVER_COUNTRIES=%s\n' "${old:-unset}"
+  printf 'new SERVER_COUNTRIES=%s\n' "$name"
+  recreate_and_wait
+}
+
+main() {
+  local cmd
+  if [[ $EUID -ne 0 ]]; then
+    die 1 'must run as root; use sudo bouldersway-vpn ...'
+  fi
+  if (( $# == 0 )); then
+    usage >&2
+    exit 2
+  fi
+  cmd=$1
+  shift
+  case $cmd in
+    status)
+      if (( $# != 0 )); then
+        die 2 'status takes no arguments'
+      fi
+      cmd_status
+      ;;
+    country)
+      cmd_country "$@"
+      ;;
+    restart)
+      if (( $# != 0 )); then
+        die 2 'restart takes no arguments'
+      fi
+      recreate_and_wait
+      ;;
+    -h | --help | help)
+      usage
+      ;;
+    *)
+      printf 'unknown subcommand: %s\n' "$cmd" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

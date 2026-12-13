@@ -1,0 +1,19 @@
+# sudoers-bouldersway-vpn: install as /etc/sudoers.d/bouldersway-vpn
+#
+# Purpose: let the unprivileged user bouldersway run one root helper without
+# a password, so the VPN can be checked, retargeted to another exit country,
+# and restarted from the normal account. The helper at
+# /usr/local/bin/bouldersway-vpn validates every argument itself and reads
+# only root-owned files, so this rule stays narrow: no shell, no direct
+# docker access, no editor, and no argument can name another file or command.
+#
+# This file must be owned root:root with mode 0440: sudo refuses a sudoers
+# file that is world writable. Copy it into place and validate it before
+# relying on it, and re-run visudo after any edit:
+#   install -o root -g root -m 0440 sudoers-bouldersway-vpn /etc/sudoers.d/bouldersway-vpn
+#   visudo -cf /etc/sudoers.d/bouldersway-vpn
+#
+# If visudo reports an error, remove the installed file at once; a broken
+# file in /etc/sudoers.d can lock sudo out.
+
+bouldersway ALL=(root) NOPASSWD: /usr/local/bin/bouldersway-vpn
