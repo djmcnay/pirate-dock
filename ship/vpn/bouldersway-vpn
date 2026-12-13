@@ -9,10 +9,21 @@
 #
 # It never uses the compose file in the user home, which bouldersway can edit.
 # Everything it reads is root-owned state:
-#   /usr/local/lib/bouldersway-ops/gluetun/compose.yml  compose copy (root:root)
-#   /etc/bouldersway-ops/gluetun.env                    secrets, mode 600
-#   /etc/bouldersway-ops/images.env                     GLUETUN_IMAGE pin
+#   /usr/local/lib/bouldersway-ops/gluetun/compose.yml      compose copy (root:root)
+#   /etc/bouldersway-ops/gluetun.env                        secrets, mode 600
+#   /etc/bouldersway-ops/images.env                         GLUETUN_IMAGE pin
+#   /usr/local/lib/bouldersway-ops/ap-vpn/plumb.sh          AP veth plumbing
+#   /usr/local/lib/bouldersway-ops/pirate-dock/compose.yml  dock compose copy
 # Egress is reported by the dock status API on loopback, 127.0.0.1:9876.
+#
+# A tunnel recreate also replaces the gluetun netns, which destroys two things
+# that live inside it: the AP veth pair made by plumb.sh, and the pirate-dock
+# container, which joins the netns with network_mode container:gluetun. So
+# after gluetun reports healthy, recreate_and_wait re-runs plumb.sh, recreates
+# pirate-dock from the root-owned compose copy, and waits for the dock status
+# API to say connected again. That stops any active dock downloads, which is
+# warned about before it happens. The script is already root only, so the
+# plumb step never runs unprivileged.
 #
 # Because sudo runs this as root, every argument is checked here and no
 # path, command or file outside the list above can be chosen by the caller.
@@ -32,11 +43,18 @@ export LC_ALL=C
 COMPOSE=/usr/local/lib/bouldersway-ops/gluetun/compose.yml
 ENV_FILE=/etc/bouldersway-ops/gluetun.env
 IMAGES_ENV=/etc/bouldersway-ops/images.env
+PLUMB=/usr/local/lib/bouldersway-ops/ap-vpn/plumb.sh
+DOCK_COMPOSE=/usr/local/lib/bouldersway-ops/pirate-dock/compose.yml
 DOCKER=/usr/bin/docker
-STATUS_URL=http://127.0.0.1:9876/status
+# The dock status API arrives through the shared gluetun netns on loopback.
+DOCK_STATUS_URL=http://127.0.0.1:9876/status
+STATUS_URL=$DOCK_STATUS_URL
 CONTAINER=gluetun
 HEALTH_TIMEOUT=90
 HEALTH_INTERVAL=3
+DOCK_TIMEOUT=120
+DOCK_INTERVAL=3
+DOCK_LOGS_TAIL=15
 # Letters, spaces and hyphens only, at most 41 characters, starts with a letter.
 COUNTRY_RE='^[A-Za-z][A-Za-z -]{0,40}$'
 
@@ -62,9 +80,13 @@ usage: bouldersway-vpn status
        bouldersway-vpn country "<Country Name>"
        bouldersway-vpn restart
 
-  status                      print the tunnel egress and docker health
+  status                      print the tunnel egress and docker health, read only
   country "<Country Name>"    set the NordVPN exit country, then recreate
   restart                     recreate the tunnel and wait for healthy
+
+A recreate also re-plumbs the AP veth (plumb.sh), recreates pirate-dock on the
+new tunnel netns and waits for its status API to report connected. That stops
+any active dock downloads.
 
 The country name takes letters, spaces and hyphens only, for example
 "Netherlands", "United States" or "United-Kingdom".
@@ -85,16 +107,11 @@ docker_health() {
   fi
 }
 
-# connected=<bool> ip=<ip> country=<code> from the dock status API.
-print_connected_line() {
-  local raw parsed
-  raw=$(curl -s -m 10 "$STATUS_URL" || true)
-  if [[ -z $raw ]]; then
-    printf 'connected=unknown ip=unknown country=unknown\n'
-    printf 'note: the dock status API at %s did not answer\n' "$STATUS_URL"
-    return 0
-  fi
-  if parsed=$(printf '%s' "$raw" | python3 -c '
+# connected=<bool> ip=<ip> country=<code> from one status API JSON payload.
+# Fails when python cannot parse or format the payload.
+format_connected() {
+  local raw=$1
+  printf '%s' "$raw" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 
@@ -108,7 +125,19 @@ def show(key):
 
 print("connected=%s ip=%s country=%s"
       % (show("connected"), show("ip"), show("country")))
-' 2>/dev/null) && [[ -n $parsed ]]; then
+' 2>/dev/null
+}
+
+# connected=<bool> ip=<ip> country=<code> from the dock status API.
+print_connected_line() {
+  local raw parsed
+  raw=$(curl -s -m 10 "$STATUS_URL" || true)
+  if [[ -z $raw ]]; then
+    printf 'connected=unknown ip=unknown country=unknown\n'
+    printf 'note: the dock status API at %s did not answer\n' "$STATUS_URL"
+    return 0
+  fi
+  if parsed=$(format_connected "$raw") && [[ -n $parsed ]]; then
     printf '%s\n' "$parsed"
     return 0
   fi
@@ -117,11 +146,52 @@ print("connected=%s ip=%s country=%s"
   printf '%s\n' "$raw"
 }
 
+# Poll the dock status API every DOCK_INTERVAL seconds until it reports
+# "connected": true, then print the connected line. Fails at DOCK_TIMEOUT.
+wait_dock_connected() {
+  local deadline raw line
+  deadline=$((SECONDS + DOCK_TIMEOUT))
+  while (( SECONDS < deadline )); do
+    raw=$(curl -s -m 10 "$DOCK_STATUS_URL" || true)
+    if [[ -n $raw ]] && line=$(format_connected "$raw") &&
+      [[ $line == 'connected=true '* ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+    sleep "$DOCK_INTERVAL"
+  done
+  return 1
+}
+
 cmd_status() {
   local health
   print_connected_line
   health=$(docker_health)
   printf 'docker_health=%s\n' "$health"
+}
+
+# The new gluetun netns has no AP veth and no dock. Re-plumb the AP path,
+# recreate pirate-dock against the new netns, then wait for it to connect.
+rejoin_dependents() {
+  printf 'warning: a tunnel recreate stops any active dock downloads\n' >&2
+  printf 're-plumbing the AP veth with %s (this script already runs as root)\n' "$PLUMB"
+  if ! bash "$PLUMB"; then
+    die 1 "the AP path is unplumbed; $CONTAINER is up, re-run sudo bash $PLUMB to retry"
+  fi
+  printf 'recreating pirate-dock from %s\n' "$DOCK_COMPOSE"
+  if ! "$DOCKER" compose -f "$DOCK_COMPOSE" up -d --force-recreate \
+    --no-build pirate-dock; then
+    die 1 'docker compose could not recreate pirate-dock; the dock stays on its old network until this is fixed'
+  fi
+  printf 'waiting up to %ss for pirate-dock to report connected on %s\n' \
+    "$DOCK_TIMEOUT" "$DOCK_STATUS_URL"
+  if wait_dock_connected; then
+    return 0
+  fi
+  printf 'pirate-dock did not report connected within %ss; last %s log lines:\n' \
+    "$DOCK_TIMEOUT" "$DOCK_LOGS_TAIL" >&2
+  "$DOCKER" logs pirate-dock 2>&1 | tail -"$DOCK_LOGS_TAIL" >&2 || true
+  die 1 'the dock did not connect after the tunnel recreate; check the logs above'
 }
 
 # Recreate gluetun from the root-owned compose copy and wait for healthy.
@@ -144,6 +214,7 @@ recreate_and_wait() {
     fi
     if [[ $health == healthy ]]; then
       print_connected_line
+      rejoin_dependents
       return 0
     fi
     sleep "$HEALTH_INTERVAL"
