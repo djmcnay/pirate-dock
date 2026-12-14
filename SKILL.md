@@ -475,6 +475,29 @@ Reliable completion-watch pattern (proven 2026-10-04, UFC 332 dual download):
 3. Watch via **cron monitor job** (`monitor: ~/.hermes/scripts/<name>-monitor.py`, `*/10 * * * *`, deliver telegram) — NOT a background bash watcher. The monitor script must print deterministic state lines (e.g. `720_full=DOWNLOADING 1080_main=DOWNLOADING`, states PROMOTED/DONE/DOWNLOADING/AWAITING from: find in MEDIA_ROOT, `.aria2` control file, `docker exec pirate-dock pgrep -af aria2c | grep <btih>`); the agent run fires only on state change, promotes via `promote-to-media.py`, verifies with `find /home/djmcnay/Media`, then removes its own cron job when everything is PROMOTED. Give the job id back to David as the handle.
 4. `terminal(background=true, notify=...)` is unreliable in this runtime (rejects both bool and list forms); don't build flows that depend on process-exit notifications.
 
+## Poison-proofing — frame gate (MANDATORY for any release that can't be trusted)
+
+Four different "The Odyssey (2026)" releases were proved to be spliced compilations of
+unrelated films (Kitsune, YTS.GG, BONE, hallowed). Every one passed the cheap checks, so
+**metadata is not evidence**: correct 172.6-min runtime, HEVC/H.264 1080p, E-AC3/AAC 5.1
+tagged `eng`, embedded PGS Blu-ray subtitles and a 13.8 GB file size were all present on fakes.
+
+Gate every suspicious payload on FRAMES:
+1. `ffprobe -v error -show_entries format=duration -of default=nw=1 <file>` — must match the
+   real runtime (for Odyssey: 10,355 s ± 200).
+2. `for t in 300 2400 4800 7200 9600 10200; do ffmpeg -v error -ss $t -i <file> -frames:v 1 -q:v 3 -y /tmp/gate_$t.jpg; done`
+3. `vision_analyze` each frame and name the production. Two different productions across six
+   frames = splice. A plausible OPENING scene proves nothing — every fake had a genuine first minute.
+4. Splice → `sudo -n mv` payload to `~/quarantine/`, add the infohash row to
+   `~/araminta-vault/99_system/health-check/pirate-dock-denylist.md`, annotate
+   `~/.local/state/dock-autopromote.json` disposition, then remove the queue entry.
+5. Genuine → clear the `odyssey` SKIP_PATTERNS hold, `--force` the promote, verify the library
+   copy and the `library scan triggered: HTTP 204` log line.
+
+Automation handles this in `odyssey-2026-watch` (daily 18:00 listing probe) plus
+`odyssey-2026-acquire` (30-min monitor-gated agent: verifies completions, triages pending
+candidates, starts at most one). State: `~/.hermes/data/odyssey-watch/`.
+
 ## Notes
 
 - Downloads land in `/downloads` inside the container, mapped to `./downloads` on the host (bind mount)
