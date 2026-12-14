@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import quote, unquote_plus
+import urllib.request
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -56,6 +57,9 @@ JACKETT_PORT = int(os.getenv("JACKETT_PORT", "9118"))  # We pass --Port 9118 to 
 JACKETT_BIN = "/opt/jackett/jackett"
 JACKETT_API_KEY = os.getenv("JACKETT_API_KEY", "")  # Set after Jackett first run
 DEFAULT_TORRENT_CATEGORIES = os.getenv("TORRENT_CATEGORIES", "2000,5000")
+# External-VPN mode: 1 = tunnel is provided by a shared (gluetun) namespace,
+# so NordVPN must not be called at all; probe egress instead of local status.
+EXTERNAL_VPN = os.getenv("EXTERNAL_VPN", "0") == "1"
 DOWNLOAD_PROCESSES: dict[int, subprocess.Popen] = {}
 TORRENT_STATUS_FILE = DATA_DIR / "torrent-status-jobs.json"
 
@@ -148,7 +152,30 @@ def _nordvpn(*args: str) -> str:
     )
     return (r.stdout + r.stderr).strip()
 
+def _vpn_egress_probe() -> dict:
+    """Fetch the egress IP/country when the tunnel is external (gluetun)."""
+    with urllib.request.urlopen("https://ipinfo.io/json", timeout=5) as resp:
+        return json.loads(resp.read().decode())
+
 def vpn_status() -> dict:
+    if EXTERNAL_VPN:
+        try:
+            data = _vpn_egress_probe()
+            ip = str(data.get("ip") or "")
+            country = str(data.get("country") or "")
+            return {
+                "connected": True,
+                "ip": ip,
+                "country": country,
+                "raw": f"external vpn (gluetun): {ip} {country}",
+            }
+        except Exception as e:
+            return {
+                "connected": False,
+                "ip": "",
+                "country": "",
+                "raw": f"external vpn (gluetun): egress probe failed: {e}",
+            }
     out = _nordvpn("status")
     connected = "Connected" in out
     ip = ""
@@ -233,6 +260,9 @@ def _local_http_alive(port: int, path: str = "/") -> bool:
 async def lifespan(app: FastAPI):
     # Startup: verify Jackett is alive (started by run.sh watchdog).
     global JACKETT_API_KEY
+    pruned_logs = _prune_old_logs()
+    if pruned_logs:
+        print(f"Pruned {pruned_logs} stale aria2 logs", flush=True)
     if not JACKETT_API_KEY:
         JACKETT_API_KEY = _jackett_api_key() or ""
     import time
@@ -257,6 +287,11 @@ async def get_status():
 
 @app.post("/vpn/connect")
 async def vpn_connect(req: VpnConnectRequest):
+    if EXTERNAL_VPN:
+        raise HTTPException(
+            status_code=409,
+            detail="VPN is managed externally by gluetun; this endpoint is disabled.",
+        )
     if req.server:
         server = _validate_nordvpn_value(req.server, "server")
         result = _nordvpn("connect", server)
@@ -267,6 +302,11 @@ async def vpn_connect(req: VpnConnectRequest):
 
 @app.post("/vpn/disconnect")
 async def vpn_disconnect():
+    if EXTERNAL_VPN:
+        raise HTTPException(
+            status_code=409,
+            detail="VPN is managed externally by gluetun; this endpoint is disabled.",
+        )
     return {"result": _nordvpn("disconnect")}
 
 # ── Anna's Archive — Search ──────────────────────────────────
@@ -847,6 +887,20 @@ def _prune_download_processes() -> None:
         if proc.poll() is not None:
             DOWNLOAD_PROCESSES.pop(pid, None)
 
+def _prune_old_logs(max_age_days: int = 7) -> int:
+    """Remove stale per-job aria2 logs so /downloads does not grow forever."""
+    cutoff = time.time() - max_age_days * 86400
+    removed = 0
+    for log in DOWNLOAD_DIR.glob(".aria2-*.log"):
+        try:
+            if log.is_symlink() or not log.is_file() or log.stat().st_mtime >= cutoff:
+                continue
+            log.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
 @app.post("/download/magnet")
 async def download_magnet(req: TorrentMagnetRequest):
     """Download a torrent via aria2."""
@@ -1062,7 +1116,8 @@ def _payload_paths(row):
     paths = []
     for entry in row.get("files", []):
         relative = Path(entry["path"])
-        if relative.is_absolute() or not relative.parts or any(p in ("..", ".") or p.startswith('.') for p in relative.parts):
+        # aria2 preallocates with filler files named ".pad"; they belong to the payload, so allow exactly that dot name.
+        if relative.is_absolute() or not relative.parts or any(p in ("..", ".") or (p.startswith('.') and p != ".pad") for p in relative.parts):
             raise HTTPException(409, "Unsafe payload path")
         path = root / relative
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
@@ -1142,7 +1197,29 @@ async def queue_delete(job_id: str, req: QueueActionRequest):
     # Delete only the enumerated payload files, never a recursive directory or logs.
     for path in _payload_paths(row):
         path.unlink()
-    return {"message": f"Deleted {len(paths)} payload files. Empty folders and resume controls retained."}
+    root = DOWNLOAD_DIR.resolve()
+    tops = sorted({p.relative_to(root).parts[0] for p in paths})
+    controls = folders = 0
+    for top in tops:
+        # aria2 resume control sits beside the item folder as <item>.aria2.
+        control = root / f"{top}.aria2"
+        if control.is_file() and not control.is_symlink() and control.resolve().is_relative_to(root):
+            control.unlink()
+            controls += 1
+        item_dir = root / top
+        if not item_dir.is_dir() or item_dir.is_symlink():
+            continue
+        # Bottom-up and non-recursive: only empty folders are removed.
+        for dirpath, _, _ in os.walk(item_dir, topdown=False):
+            directory = Path(dirpath)
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            try:
+                directory.rmdir()
+                folders += 1
+            except OSError:
+                continue
+    return {"message": f"Deleted {len(paths)} payload files, cleared {controls} resume controls and {folders} empty folders."}
 
 
 # ── Download management ─────────────────────────────────────

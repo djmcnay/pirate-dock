@@ -1,0 +1,15 @@
+# Enabled in M14 (see RUNBOOK.md). The off-box destination and the ssh user
+# come from /etc/bouldersway-ops/backup.env (BACKUP_DEST, BACKUP_SSH_USER),
+# written by morning/01-snapshot.sh.
+[Unit]
+Description=bouldersway: daily config snapshot, copied off-box
+RequiresMountsFor=/srv/jellyfin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/bouldersway-ops/backup.env
+ExecStart=/usr/bin/env bash /usr/local/lib/bouldersway-ops/backup/snapshot.sh
+Nice=10
+IOSchedulingClass=idle
