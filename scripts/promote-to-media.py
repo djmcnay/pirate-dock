@@ -35,6 +35,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import dock_events
+except ImportError:
+    dock_events = None
+
 DOCK_DOWNLOADS = Path("/home/djmcnay/Documents/GitHub/pirate-dock/downloads")
 MEDIA_ROOT = Path("/home/djmcnay/Media")
 JELLYFIN = "http://localhost:8096"
@@ -407,17 +415,54 @@ def jellyfin_auth() -> str | None:
     return ah
 
 
-def scan(ah: str | None) -> None:
+def _emit_p2m(event: str, item_name: str, dry: bool = False, **fields) -> None:
+    if dry or dock_events is None:
+        return
+    dock_events.emit(
+        event,
+        key=item_name,
+        item=item_name,
+        actor=f"promote-to-media.py:{os.getpid()}",
+        dry_run=dry,
+        **fields,
+    )
+
+
+def scan(
+    ah: str | None,
+    *,
+    key: str | None = None,
+    target: Path | str | None = None,
+    noop: bool = False,
+    targets_to_verify: list[Path] | None = None,
+    dry: bool = False,
+) -> dict | None:
+    if dock_events is not None and key is not None:
+        return dock_events.refresh_and_verify_scan(
+            key=key,
+            item=key,
+            fired_by="promote-to-media",
+            target=str(target or MEDIA_ROOT),
+            noop=noop,
+            auth_header=ah,
+            jellyfin_base=JELLYFIN,
+            targets_to_verify=targets_to_verify,
+            dry_run=dry,
+            actor=f"promote-to-media.py:{os.getpid()}",
+            log_fn=log,
+        )
     if not ah:
         log("  (skipping library scan — no auth)")
-        return
+        return None
     req = urllib.request.Request(f"{JELLYFIN}/Library/Refresh", method="POST",
                                  headers={"Authorization": ah})
     try:
         resp = urllib.request.urlopen(req, timeout=30)
         log(f"  library scan triggered: HTTP {resp.status}")
+        return {"http_status": resp.status}
     except Exception as e:
         log(f"  library scan FAILED: {e}")
+        return {"http_status": None}
 
 
 def main() -> None:
@@ -437,6 +482,7 @@ def main() -> None:
     src = DOCK_DOWNLOADS / item
     if not src.exists():
         log(f"ERROR: {src} not found (try --list)")
+        _emit_p2m("promote_failed", item, dry=dry, reason=f"source not found: {src}")
         sys.exit(1)
 
     section, dest_dir, moves = plan(src)
@@ -466,8 +512,10 @@ def main() -> None:
         seen: dict[Path, Path] = {}
         for f, d in moves:
             if d in seen:
-                log(f"ABORT: duplicate destination {d} for both "
-                    f"{seen[d].name} and {f.name} — differentiating label needed")
+                reason_msg = (f"duplicate destination {d} for both "
+                              f"{seen[d].name} and {f.name} — differentiating label needed")
+                log(f"ABORT: {reason_msg}")
+                _emit_p2m("promote_failed", src.name, dry=dry, reason=reason_msg)
                 sys.exit(2)
             seen[d] = f
 
@@ -482,10 +530,31 @@ def main() -> None:
             # EVERY planned destination already exists byte-identical — only
             # then is "nothing to do" true; partial plans must copy the rest
             log("already promoted (all destinations exist with matching sizes) — nothing to do")
-            scan(jellyfin_auth())
+            dest_entries = [
+                {"src": str(f), "dest": str(d), "size": f.stat().st_size}
+                for f, d in moves
+            ]
+            _emit_p2m("promote", src.name, dry=dry, dest=dest_entries, section=section, noop=True)
+            _emit_p2m(
+                "verify",
+                src.name,
+                dry=dry,
+                files=[{"path": str(d), "cmp": "ok"} for _, d in moves],
+                verdict="pass",
+            )
+            scan(
+                jellyfin_auth(),
+                key=src.name,
+                target=dest_dir,
+                noop=True,
+                targets_to_verify=[d for _, d in moves],
+                dry=dry,
+            )
             return
-        log(f"ABORT: {len(real_conflicts) - len(same)} destination file(s) exist with "
-            f"DIFFERENT sizes — resolve manually: {real_conflicts[:3]}")
+        reason_msg = (f"{len(real_conflicts) - len(same)} destination file(s) exist with "
+                      f"DIFFERENT sizes — resolve manually: {real_conflicts[:3]}")
+        log(f"ABORT: {reason_msg}")
+        _emit_p2m("promote_failed", src.name, dry=dry, reason=reason_msg)
         sys.exit(2)
 
     # plan must copy something real (a plan with zero moves reports success
@@ -495,32 +564,69 @@ def main() -> None:
             # every episode already exists in the library: a successful no-op,
             # not an error (the S16-different-encode case churned otherwise)
             log("already promoted (all episodes present in library) — nothing to do")
-            scan(jellyfin_auth())
+            _emit_p2m("promote", src.name, dry=dry, dest=[], section=section, noop=True)
+            scan(
+                jellyfin_auth(),
+                key=src.name,
+                target=dest_dir,
+                noop=True,
+                targets_to_verify=[dest_dir],
+                dry=dry,
+            )
             return
-        log("ABORT: plan produced zero file moves — nothing verified, refusing "
-            "to claim success")
+        reason_msg = "plan produced zero file moves — nothing verified, refusing to claim success"
+        log(f"ABORT: {reason_msg}")
+        _emit_p2m("promote_failed", src.name, dry=dry, reason=reason_msg)
         sys.exit(2)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for f, d in moves:
-        d.parent.mkdir(parents=True, exist_ok=True)
-        # atomic publish: copy to a unique temp sibling, then os.replace — a
-        # crash or concurrent run can never leave a half-written final file
-        tmp = d.parent / f".part_{os.getpid()}_{d.name}"
-        try:
-            shutil.copy2(f, tmp)
-            if tmp.stat().st_size != f.stat().st_size:
-                raise IOError(f"temp copy size mismatch for {tmp.name}")
-            os.replace(tmp, d)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
+    try:
+        for f, d in moves:
+            d.parent.mkdir(parents=True, exist_ok=True)
+            # atomic publish: copy to a unique temp sibling, then os.replace — a
+            # crash or concurrent run can never leave a half-written final file
+            tmp = d.parent / f".part_{os.getpid()}_{d.name}"
+            try:
+                shutil.copy2(f, tmp)
+                if tmp.stat().st_size != f.stat().st_size:
+                    raise IOError(f"temp copy size mismatch for {tmp.name}")
+                os.replace(tmp, d)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+    except Exception as exc:
+        _emit_p2m("promote_failed", src.name, dry=dry, reason=str(exc))
+        raise
+
+    dest_entries = [
+        {"src": str(f), "dest": str(d), "size": f.stat().st_size}
+        for f, d in moves
+    ]
+    _emit_p2m("promote", src.name, dry=dry, dest=dest_entries, section=section, noop=False)
+
+    verify_files = [
+        {
+            "path": str(d),
+            "cmp": "ok" if (d.exists() and d.stat().st_size == f.stat().st_size) else "mismatch",
+        }
+        for f, d in moves
+    ]
     bad = [(f, d) for f, d in moves if not d.exists() or d.stat().st_size != f.stat().st_size]
     if bad:
+        _emit_p2m("verify", src.name, dry=dry, files=verify_files, verdict="fail")
+        _emit_p2m("promote_failed", src.name, dry=dry, reason=f"verify failed for {len(bad)} file(s)")
         log(f"VERIFY FAILED for {len(bad)} file(s): {[str(d) for _, d in bad]}")
         sys.exit(2)
+    _emit_p2m("verify", src.name, dry=dry, files=verify_files, verdict="pass")
     log(f"verified: {len(moves)} file(s) copied byte-exact")
-    scan(jellyfin_auth())
+    scan(
+        jellyfin_auth(),
+        key=src.name,
+        target=dest_dir,
+        noop=False,
+        targets_to_verify=[d for _, d in moves],
+        dry=dry,
+    )
 
 
 if __name__ == "__main__":

@@ -22,11 +22,20 @@ Behaviour:
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import dock_events
+except ImportError:
+    dock_events = None
 
 YT = "/home/djmcnay/.local/bin/yt-dlp"
 # 2026-era YouTube requires a JS runtime + remote challenge components for the
@@ -57,7 +66,8 @@ def sanitize(s: str) -> str:
     return s[:120]
 
 
-def jellyfin_scan():
+def jellyfin_scan(dest: Path | str | None = None, key: str | None = None):
+    import urllib.request
     ah = JF_AUTH.read_text().strip() if JF_AUTH.exists() else None
     if not ah:
         body = json.dumps({"Username": "david", "Pw": "Badgers8!"}).encode()
@@ -65,12 +75,26 @@ def jellyfin_scan():
             headers={"Content-Type": "application/json",
                      "Authorization": 'MediaBrowser Client="Hermes", Device="ytdl", '
                                       'DeviceId="yt-1", Version="1.0"'}, method="POST")
-        import urllib.request
         d = json.loads(urllib.request.urlopen(req, timeout=30).read())
         ah = ('MediaBrowser Client="Hermes", Device="ytdl", DeviceId="yt-1", '
               'Version="1.0", Token="%s"') % d["AccessToken"]
         JF_AUTH.write_text(ah)
-    import urllib.request
+    if dock_events is not None and (dest is not None or key is not None):
+        target_path = Path(dest) if dest is not None else MEDIA
+        key_val = key or target_path.name
+        res = dock_events.refresh_and_verify_scan(
+            key=key_val,
+            item=key_val,
+            fired_by="yt-to-media",
+            target=str(target_path),
+            noop=False,
+            auth_header=ah,
+            jellyfin_base=JELLYFIN,
+            targets_to_verify=[target_path] if dest is not None else None,
+            actor=f"yt-to-media.py:{os.getpid()}",
+        )
+        log(f"library scan: {res.get('http_status')}")
+        return res
     req = urllib.request.Request(f"{JELLYFIN}/Library/Refresh", method="POST",
         headers={"Authorization": ah})
     code = urllib.request.urlopen(req, timeout=30).status
@@ -166,7 +190,7 @@ def main():
         leftover.unlink(missing_ok=True)
 
     log("scanning Jellyfin library...")
-    jellyfin_scan()
+    jellyfin_scan(dest=dest, key=dest.name)
     log(f"DONE: {dest}")
 
 

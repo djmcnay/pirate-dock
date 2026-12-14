@@ -32,6 +32,7 @@ Usage:
 """
 import fcntl
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -40,6 +41,14 @@ import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import dock_events
+except ImportError:
+    dock_events = None
 
 DOCK = Path("/home/djmcnay/Documents/GitHub/pirate-dock/downloads")
 MEDIA = Path("/home/djmcnay/Media")
@@ -544,6 +553,73 @@ def delete_verified_files(item: Path, verified: list[Path],
 
 # ── per-item state machine (audit findings 4, 14) ────────────────────────────
 
+def _payload_inventory(item: Path) -> tuple[int, list[str]]:
+    """Return total payload bytes and relative file paths (excluding .aria2)."""
+    try:
+        if item.is_file():
+            return item.stat().st_size, [item.name]
+        if item.is_dir():
+            total = 0
+            files: list[str] = []
+            for p in sorted(item.rglob("*")):
+                if p.is_file() and not p.name.endswith(".aria2"):
+                    try:
+                        total += p.stat().st_size
+                        files.append(str(p.relative_to(item)))
+                    except OSError:
+                        continue
+            return total, files
+    except OSError:
+        pass
+    return 0, []
+
+
+def _lookup_job_context(name: str, st: dict) -> tuple[str | None, str | None]:
+    """Resolve (job_id, infohash) from state, env, or past request events in the ledger."""
+    job_id = st.get("job_id") or os.environ.get("DOCK_JOB_ID") or None
+    infohash = st.get("infohash") or os.environ.get("DOCK_INFOHASH") or None
+    if (not job_id or not infohash) and dock_events is not None:
+        try:
+            path = dock_events.events_file_path()
+            if path.is_file():
+                for line in reversed(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("key") == name or ev.get("item") == name or ev.get("release") == name:
+                        if not job_id and ev.get("job_id"):
+                            job_id = str(ev["job_id"])
+                        if not infohash and ev.get("infohash"):
+                            infohash = str(ev["infohash"])
+                        if job_id or infohash:
+                            break
+        except Exception:
+            pass
+    return job_id, infohash
+
+
+def _emit_autopromote(event: str, name: str, st: dict, dry: bool, **fields) -> None:
+    if dry or dock_events is None:
+        return
+    job_id, infohash = _lookup_job_context(name, st)
+    dock_events.emit(
+        event,
+        key=name,
+        item=name,
+        job_id=job_id,
+        infohash=infohash,
+        actor=f"dock-autopromote.py:{os.getpid()}",
+        dry_run=dry,
+        **fields,
+    )
+
+
 def promote_item(item: Path, state: dict, dry: bool) -> None:
     name = item.name
     st = state.setdefault(name, {})
@@ -554,6 +630,7 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
             log(f"ignored non-media artefact: {name}")
             st.update(stage="artefact-ignored", at=time.time())
             save_state(state)
+            _emit_autopromote("gate", name, st, dry, stage="artefact-ignored", verdict="skip", detail="ignored non-media artefact")
         return
 
     # In-flight items return BEFORE the source-change reset: bytes under an
@@ -578,16 +655,23 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
                  "artefact-ignored"):
         return
 
+    if not dry and stage is None and not st.get("landed_at"):
+        total_bytes, rel_files = _payload_inventory(item)
+        st["landed_at"] = time.time()
+        _emit_autopromote("landed", name, st, dry, bytes=total_bytes, files=rel_files)
+
     if item.suffix.lower() in BOOK_EXTS:
         log(f"book item (reported only, never promoted): {name}")
         st.update(stage="book-noted", at=time.time())
         save_state(state)
+        _emit_autopromote("gate", name, st, dry, stage="book-noted", verdict="skip", detail="book item")
         return
 
     if not vids:
         log(f"SKIP {name}: no video files found")
         st.update(stage="skipped-no-video", source_sig=sig, at=time.time())
         save_state(state)
+        _emit_autopromote("gate", name, st, dry, stage="skipped-no-video", verdict="fail", detail="no video files found")
         return
 
     if dry:
@@ -616,6 +700,7 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
                 st.update(stage=SCAN_LIMIT_STAGE, source_sig=sig, at=time.time(),
                           validation_detail=detail)
                 save_state(state)
+                _emit_autopromote("gate", name, st, dry, stage=SCAN_LIMIT_STAGE, verdict="retry", detail=detail)
                 return
             if status != "clean":
                 label = status.upper()
@@ -623,11 +708,13 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
                 st.update(stage=status, source_sig=sig, at=time.time(),
                           validation_detail=detail)
                 save_state(state)
+                _emit_autopromote("gate", name, st, dry, stage=status, verdict="fail", detail=detail)
                 return
             log(f"  security clean: {v.name}")
         st.update(security_validated=True, validation_source_sig=sig,
                   source_sig=sig, at=time.time())
         save_state(state)
+        _emit_autopromote("gate", name, st, dry, stage="security_validated", verdict="pass", detail="clean")
 
     # ── 1. pre-promote duplicate check: if the library ALREADY holds an
     # identity-verified copy of every video, skip promotion (a twin folder
@@ -635,10 +722,12 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
     by_size0 = by_size_pre if by_size_pre is not None else library_files_by_size()
     if all(film_identity_verified(v, by_size0) for v in vids):
         log(f"already in library (identity-verified) — clearing duplicate: {name}")
+        bytes_before, _ = _payload_inventory(item)
         if delete_verified_files(item, vids, by_size0):
             st.update(stage="done", dock_cleared=True, at=time.time())
             log(f"cleared duplicate dock copy: {name}")
             save_state(state)
+            _emit_autopromote("retire", name, st, dry, bytes_freed=bytes_before, reason="duplicate-in-library")
         else:
             st.update(stage="promoted", at=time.time())
             save_state(state)
@@ -654,14 +743,20 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
                 log(f"DECODE-FAIL {name}: {v.name} — flagged, NOT promoted")
                 st.update(stage="decode-failed", source_sig=sig, at=time.time())
                 save_state(state)
+                _emit_autopromote("gate", name, st, dry, stage="decode-failed", verdict="fail", detail=f"decode failed: {v.name}")
                 return
         st.update(stage="decode-checked", source_sig=sig, at=time.time())
         save_state(state)
+        _emit_autopromote("gate", name, st, dry, stage="decode-checked", verdict="pass", detail="decoded frame verified")
 
     # ── 3. promote (byte-verified inside the promoter; it aborts on conflicts)
+    job_id, infohash = _lookup_job_context(name, st)
+    sub_env = os.environ.copy()
+    sub_env["DOCK_JOB_ID"] = str(job_id) if job_id is not None else ""
+    sub_env["DOCK_INFOHASH"] = str(infohash) if infohash is not None else ""
     r = subprocess.run(
         ["python3", str(SCRIPTS / "promote-to-media.py"), name],
-        capture_output=True, text=True, timeout=7200)
+        capture_output=True, text=True, timeout=7200, env=sub_env)
     out = (r.stdout + r.stderr).strip()
     log(f"promote {name}: rc={r.returncode}")
     if out:
@@ -714,9 +809,11 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
         else:
             log(f"  IDENTITY-UNVERIFIED (kept): {v.name}")
     if verified and len(verified) == len(vids):
+        bytes_before, _ = _payload_inventory(item)
         if delete_verified_files(item, verified, by_size):
             st.update(stage="done", dock_cleared=True, at=time.time())
             log(f"cleared dock copy (identity-verified): {name}")
+            _emit_autopromote("retire", name, st, dry, bytes_freed=bytes_before, reason="promoted-verified")
         else:
             st.update(stage="promoted", at=time.time())  # resumable next pass
     else:
@@ -729,6 +826,7 @@ def promote_item(item: Path, state: dict, dry: bool) -> None:
             st.update(stage="superseded-duplicate", at=time.time(),
                       kept_reason="identity differs from library copy")
             log(f"SUPERSEDED (library holds different encode): {name}")
+            _emit_autopromote("gate", name, st, dry, stage="superseded-duplicate", verdict="hold", detail="identity differs from library copy")
         else:
             log(f"KEEP dock copy (identity not established): {missing}")
             st.update(stage="promoted", at=time.time())
@@ -836,6 +934,7 @@ def main() -> None:
                 log(f"exempt (SKIP list): {entry.name}")
                 st.update(stage="skipped", at=time.time())
                 save_state(state)
+                _emit_autopromote("gate", entry.name, st, False, stage="skipped", verdict="skip", detail="exempt (SKIP list)")
             continue
         try:
             promote_item(entry, state, dry=False)
