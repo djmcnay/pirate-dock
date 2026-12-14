@@ -37,6 +37,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DOCK_EVENTS_PATH = REPO_ROOT / "scripts" / "dock_events.py"
 DOCK_STATE_PATH = REPO_ROOT / "scripts" / "dock_state.py"
 DOCK_REPORT_PATH = REPO_ROOT / "scripts" / "dock-report.py"
 
@@ -49,6 +50,7 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+dock_events = _load_module("dock_events", DOCK_EVENTS_PATH)
 dock_state = _load_module("dock_state", DOCK_STATE_PATH)
 dock_report = _load_module("dock_report", DOCK_REPORT_PATH)
 
@@ -1271,6 +1273,576 @@ def test_cli_section_filter_and_exit_code_2_when_tunnel_down_or_unreachable(ship
     doc = json.loads(buf2.getvalue())
     assert doc["env"]["reachable"] is False
     assert doc["env"]["tunnel_up"] is False
+
+
+# ── Increment 2.1: Ledger Emitter, Scan Poll, Dedupe, Pre-Ledger & Promote ───
+
+
+def test_emit_writes_one_atomic_line_under_4kb_with_envelope(tmp_path, monkeypatch):
+    events_file = tmp_path / "dummy-events.jsonl"
+    open_flags: list[int] = []
+    write_payloads: list[bytes] = []
+    real_open = os.open
+    real_write = os.write
+
+    def spy_open(path, flags, mode=0o777):
+        open_flags.append(flags)
+        return real_open(path, flags, mode)
+
+    def spy_write(fd, data):
+        write_payloads.append(bytes(data))
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "write", spy_write)
+
+    rec = dock_events.emit(
+        "promote",
+        key="dummy-key-alpha",
+        item="dummy-key-alpha",
+        job_id="dummy-job-001",
+        infohash="0123456789abcdef0123456789abcdef01234567",
+        actor="dummy-actor:100",
+        ts=1797180000,
+        dest="/srv/jellyfin/media/movies/Dummy Alpha (2026)/Dummy Alpha (2026).mkv",
+        detail="x" * 6000,
+        events_file=events_file,
+        dry_run=False,
+    )
+
+    assert rec is not None
+    assert len(open_flags) == 1
+    assert open_flags[0] & os.O_APPEND
+    assert len(write_payloads) == 1
+    assert len(write_payloads[0]) < 4096
+    assert write_payloads[0].endswith(b"\n")
+
+    lines = events_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    parsed = json.loads(lines[0])
+    for env_key in ("v", "ts", "event", "key", "job_id", "infohash", "actor", "item"):
+        assert env_key in parsed
+    assert parsed["v"] == 1
+    assert parsed["ts"] == "2026-12-13T16:40:00Z"
+    assert parsed["ts"].endswith("Z")
+    assert parsed["event"] == "promote"
+    assert parsed["key"] == "dummy-key-alpha"
+    assert parsed["job_id"] == "dummy-job-001"
+    assert parsed["infohash"] == "0123456789abcdef0123456789abcdef01234567"
+    assert parsed["actor"] == "dummy-actor:100"
+    assert parsed["item"] == "dummy-key-alpha"
+
+
+def test_emit_dry_run_is_silent(tmp_path, monkeypatch):
+    events_file = tmp_path / "dry-run-events.jsonl"
+
+    res1 = dock_events.emit(
+        "promote",
+        key="dummy-dry-1",
+        events_file=events_file,
+        dry_run=True,
+    )
+    assert res1 is None
+    assert not events_file.exists()
+
+    monkeypatch.setenv("DOCK_DRY_RUN", "1")
+    res2 = dock_events.emit(
+        "promote",
+        key="dummy-dry-2",
+        events_file=events_file,
+    )
+    assert res2 is None
+    assert not events_file.exists()
+
+
+def test_emit_swallows_exceptions_and_logs_to_stderr(tmp_path, monkeypatch, capsys):
+    events_file = tmp_path / "fail-events.jsonl"
+
+    def broken_open(*_args, **_kwargs):
+        raise OSError("simulated disk write failure")
+
+    monkeypatch.setattr(os, "open", broken_open)
+
+    res = dock_events.emit(
+        "promote",
+        key="dummy-fail-key",
+        events_file=events_file,
+        dry_run=False,
+    )
+    assert res is None
+    captured = capsys.readouterr()
+    assert "simulated disk write failure" in captured.err
+
+
+def test_scan_poll_confirmed_versus_accepted_unconfirmed(tmp_path):
+    events_confirmed = tmp_path / "scan-confirmed.jsonl"
+    target_path = "/srv/jellyfin/media/movies/Dummy Confirmed (2026)/Dummy Confirmed (2026).mkv"
+    clock_vals = iter([100.0, 100.2, 101.5, 101.5])
+    task_states = iter(
+        [
+            (200, [{"Key": "RefreshLibrary", "State": "Idle", "LastExecutionResult": {"EndTimeUtc": "2026-12-13T17:00:00Z"}}]),
+            (200, [{"Key": "RefreshLibrary", "State": "Running", "LastExecutionResult": {"EndTimeUtc": "2026-12-13T17:00:00Z"}}]),
+            (200, [{"Key": "RefreshLibrary", "State": "Idle", "LastExecutionResult": {"EndTimeUtc": "2026-12-13T17:05:00Z"}}]),
+        ]
+    )
+
+    def http_confirmed(method: str, path: str):
+        if method == "POST" and path == "/Library/Refresh":
+            return 204, None
+        if method == "GET" and path == "/ScheduledTasks":
+            return next(task_states)
+        if method == "GET" and path.startswith("/Items"):
+            return 200, {"Items": [{"Id": "dummy-item-id-99", "Path": target_path}]}
+        return 404, None
+
+    res_ok = dock_events.refresh_and_verify_scan(
+        key="dummy-confirmed-key",
+        fired_by="dummy-test",
+        target=target_path,
+        http_fn=http_confirmed,
+        clock=lambda: next(clock_vals, 102.0),
+        sleeper=lambda _: None,
+        events_file=events_confirmed,
+        dry_run=False,
+    )
+    assert res_ok["indexed"] is True
+    assert res_ok["evidence"] == "item:dummy-item-id-99"
+    confirmed_rows = [json.loads(ln) for ln in events_confirmed.read_text(encoding="utf-8").splitlines()]
+    scan_done_ok = [r for r in confirmed_rows if r["event"] == "scan_done"][-1]
+    assert scan_done_ok["indexed"] is True
+    assert scan_done_ok["evidence"] == "item:dummy-item-id-99"
+
+    # Unconfirmed case: refresh accepted (204) and task finishes, but item is not found in /Items
+    events_unconfirmed = tmp_path / "scan-unconfirmed.jsonl"
+    clock_vals_2 = iter([200.0, 200.5, 201.5, 201.5])
+    task_states_2 = iter(
+        [
+            (200, [{"Key": "RefreshLibrary", "State": "Idle", "LastExecutionResult": {"EndTimeUtc": "2026-12-13T17:00:00Z"}}]),
+            (200, [{"Key": "RefreshLibrary", "State": "Idle", "LastExecutionResult": {"EndTimeUtc": "2026-12-13T17:06:00Z"}}]),
+        ]
+    )
+
+    def http_unconfirmed(method: str, path: str):
+        if method == "POST" and path == "/Library/Refresh":
+            return 204, None
+        if method == "GET" and path == "/ScheduledTasks":
+            return next(task_states_2)
+        if method == "GET" and path.startswith("/Items"):
+            return 200, {"Items": []}
+        return 404, None
+
+    res_unconf = dock_events.refresh_and_verify_scan(
+        key="dummy-unconfirmed-key",
+        fired_by="dummy-test",
+        target=target_path,
+        http_fn=http_unconfirmed,
+        clock=lambda: next(clock_vals_2, 202.0),
+        sleeper=lambda _: None,
+        events_file=events_unconfirmed,
+        dry_run=False,
+    )
+    assert res_unconf["indexed"] is None
+    assert res_unconf["evidence"] == "accepted-unconfirmed"
+    unconf_rows = [json.loads(ln) for ln in events_unconfirmed.read_text(encoding="utf-8").splitlines()]
+    scan_done_unconf = [r for r in unconf_rows if r["event"] == "scan_done"][-1]
+    assert scan_done_unconf["indexed"] is None
+    assert scan_done_unconf["evidence"] == "accepted-unconfirmed"
+
+
+def test_report_dedupes_on_key_event_dest_keeping_last_ts_and_allows_missing_gate_on_repeat_pass(
+    ship_collected_fixture,
+):
+    fixture = copy.deepcopy(ship_collected_fixture)
+    dummy_dest = "/srv/jellyfin/media/movies/Dummy Repeat (2026)/Dummy Repeat (2026).mkv"
+    fixture["find"]["library"].append(
+        {
+            "path": dummy_dest,
+            "type": "f",
+            "size": 777000000,
+            "mtime": dock_state.parse_timestamp("2026-12-13T17:40:00Z"),
+        }
+    )
+
+    # Repeat passes emit duplicate (key, event, dest) rows and omit gate on the repeat pass
+    events = [
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:10:00Z",
+            "event": "landed",
+            "key": "Dummy.Repeat.2026.1080p",
+            "item": "Dummy.Repeat.2026.1080p",
+            "bytes": 777000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:20:00Z",
+            "event": "promote",
+            "key": "Dummy.Repeat.2026.1080p",
+            "item": "Dummy.Repeat.2026.1080p",
+            "dest": dummy_dest,
+            "size": 777000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:45:00Z",
+            "event": "promote",
+            "key": "Dummy.Repeat.2026.1080p",
+            "item": "Dummy.Repeat.2026.1080p",
+            "dest": dummy_dest,
+            "size": 777000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:30:00Z",
+            "event": "promote",
+            "key": "Dummy.Repeat.2026.1080p",
+            "item": "Dummy.Repeat.2026.1080p",
+            "dest": dummy_dest,
+            "size": 777000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:46:00Z",
+            "event": "verify",
+            "key": "Dummy.Repeat.2026.1080p",
+            "item": "Dummy.Repeat.2026.1080p",
+            "files": [{"path": dummy_dest, "cmp": "ok"}],
+            "verdict": "pass",
+        },
+    ]
+
+    state = dock_state.reconcile(fixture, events=events, now=REF_NOW_ISO)
+    matching_promos = [r for r in state["promoted"] if r.get("dest") == dummy_dest]
+    assert len(matching_promos) == 1
+    assert matching_promos[0]["state"] == "promoted"
+    assert matching_promos[0]["promoted_at"] == "2026-12-13T17:45:00Z"
+    assert matching_promos[0]["verified"] is True
+
+
+def test_pre_ledger_state_file_keys_with_no_events_labelled_pre_ledger_no_events(
+    ship_collected_fixture,
+):
+    fixture = copy.deepcopy(ship_collected_fixture)
+    dummy_lib_path = "/srv/jellyfin/media/movies/Dummy PreLedger (2026)/Dummy PreLedger (2026).mkv"
+    fixture["find"]["library"].append(
+        {
+            "path": dummy_lib_path,
+            "type": "f",
+            "size": 555000000,
+            "mtime": dock_state.parse_timestamp("2026-12-13T16:00:00Z"),
+        }
+    )
+    fixture["state_file"] = {
+        "Dummy PreLedger (2026).mkv": {"stage": "done", "dock_cleared": True, "at": dock_state.parse_timestamp("2026-12-13T16:00:00Z")},
+        "Dummy.StateOnly.Key.2026": {"stage": "done", "dock_cleared": True, "at": dock_state.parse_timestamp("2026-12-13T15:00:00Z")},
+    }
+
+    state = dock_state.reconcile(fixture, events=[], now=REF_NOW_ISO)
+    by_name = {r["name"]: r for r in state["promoted"]}
+
+    assert "Dummy PreLedger (2026).mkv" in by_name
+    assert by_name["Dummy PreLedger (2026).mkv"]["state"] == "pre-ledger, no events"
+    assert by_name["Dummy PreLedger (2026).mkv"]["display_state"] == "pre-ledger, no events"
+    assert by_name["Dummy PreLedger (2026).mkv"]["state"] != "unledgered"
+
+    assert "Dummy.StateOnly.Key.2026" in by_name
+    assert by_name["Dummy.StateOnly.Key.2026"]["state"] == "pre-ledger, no events"
+    assert by_name["Dummy.StateOnly.Key.2026"]["display_state"] == "pre-ledger, no events"
+
+    table = dock_report.render_table(state, section="promoted", now=REF_NOW_ISO)
+    assert "pre-ledger, no events" in table
+
+
+def test_promote_row_with_recorded_dest_shows_as_promoted_not_unledgered_and_missing_ledger_ok(
+    ship_collected_fixture,
+    tmp_path,
+):
+    fixture = copy.deepcopy(ship_collected_fixture)
+    dummy_dest = "/srv/jellyfin/media/movies/Dummy Recorded (2026)/Dummy Recorded (2026).mkv"
+    fixture["find"]["library"].append(
+        {
+            "path": dummy_dest,
+            "type": "f",
+            "size": 888000000,
+            "mtime": dock_state.parse_timestamp("2026-12-13T17:20:00Z"),
+        }
+    )
+
+    events = [
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:21:00Z",
+            "event": "promote",
+            "key": "Dummy.Recorded.2026.1080p",
+            "item": "Dummy.Recorded.2026.1080p",
+            "dest": [{"src": "/downloads/Dummy.Recorded.2026.1080p/video.mkv", "dest": dummy_dest, "size": 888000000}],
+        }
+    ]
+
+    state = dock_state.reconcile(fixture, events=events, now=REF_NOW_ISO)
+    rows_for_dest = [r for r in state["promoted"] if r.get("dest") == dummy_dest]
+    assert len(rows_for_dest) == 1
+    assert rows_for_dest[0]["kind"] == "ledgered"
+    assert rows_for_dest[0]["state"] == "promoted"
+    assert rows_for_dest[0]["display_state"] == "promoted"
+    assert not any(r.get("dest") == dummy_dest and r.get("state") == "unledgered" for r in state["promoted"])
+
+    # Missing ledger file via --events is not an error
+    missing_ledger = tmp_path / "does-not-exist-events.jsonl"
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = dock_report.main(
+            ["--section", "promoted", "--events", str(missing_ledger), "--now", REF_NOW_ISO],
+            collector=lambda **_: fixture,
+        )
+    assert rc == 0
+
+
+# ── Increment 2.2: Remote Ledger Collection, Merge, Dedupe & Secret Stripping ──
+
+
+def test_remote_ledger_events_change_row_from_unledgered_to_promoted(ship_collected_fixture):
+    fixture_unledgered = copy.deepcopy(ship_collected_fixture)
+    dummy_dest = "/srv/jellyfin/media/movies/Dummy Remote Ledger (2026)/Dummy Remote Ledger (2026).mkv"
+    fixture_unledgered["find"]["library"].append(
+        {
+            "path": dummy_dest,
+            "type": "f",
+            "size": 910000000,
+            "mtime": dock_state.parse_timestamp("2026-12-13T17:10:00Z"),
+        }
+    )
+
+    # Without remote ledger events, the media file is unledgered
+    state_before = dock_state.reconcile(fixture_unledgered, now=REF_NOW_ISO)
+    rows_before = [r for r in state_before["promoted"] if r.get("dest") == dummy_dest]
+    assert len(rows_before) == 1
+    assert rows_before[0]["kind"] == "unledgered"
+    assert rows_before[0]["state"] == "unledgered"
+
+    # With remote ledger events collected in the SSH pass (and no local --events passed),
+    # the row changes from unledgered to promoted
+    fixture_remote = copy.deepcopy(fixture_unledgered)
+    fixture_remote["events"] = [
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:12:00Z",
+            "event": "promote",
+            "key": "Dummy.Remote.Ledger.2026.1080p",
+            "item": "Dummy.Remote.Ledger.2026.1080p",
+            "dest": dummy_dest,
+            "size": 910000000,
+        }
+    ]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = dock_report.main(
+            ["--section", "promoted", "--now", REF_NOW_ISO],
+            collector=lambda **_: fixture_remote,
+        )
+    assert rc == 0
+    state_after = dock_state.reconcile(fixture_remote, now=REF_NOW_ISO)
+    rows_after = [r for r in state_after["promoted"] if r.get("dest") == dummy_dest]
+    assert len(rows_after) == 1
+    assert rows_after[0]["kind"] == "ledgered"
+    assert rows_after[0]["state"] == "promoted"
+    assert rows_after[0]["display_state"] == "promoted"
+    assert "Dummy.Remote.Ledger.2026.1080p" in buf.getvalue()
+
+
+def test_missing_remote_ledger_is_silent(ship_collected_fixture, tmp_path):
+    missing_remote_path = str(tmp_path / "nonexistent-remote-dock-events.jsonl")
+    script = dock_state.build_remote_probe_script(events_path=missing_remote_path)
+
+    # Execute the probe's load_jsonl helper directly against a missing path
+    ns: dict[str, Any] = {}
+    probe_prefix = script.split("doc = {", 1)[0]
+    exec(probe_prefix, ns)
+    loaded = ns["load_jsonl"](missing_remote_path)
+    assert loaded == []
+
+    # Also verify collect_remote and CLI with --events-remote pointing to a missing file is silent and not an error
+    captured_kwargs: dict[str, Any] = {}
+
+    def fake_collector(**kwargs):
+        captured_kwargs.update(kwargs)
+        payload = copy.deepcopy(ship_collected_fixture)
+        payload["events"] = []
+        return payload
+
+    buf = io.StringIO()
+    err_buf = io.StringIO()
+    from contextlib import redirect_stderr
+
+    with redirect_stdout(buf), redirect_stderr(err_buf):
+        rc = dock_report.main(
+            [
+                "--section",
+                "promoted",
+                "--events-remote",
+                missing_remote_path,
+                "--now",
+                REF_NOW_ISO,
+            ],
+            collector=fake_collector,
+        )
+    assert rc == 0
+    assert captured_kwargs.get("events_remote") == missing_remote_path
+    assert err_buf.getvalue() == ""
+    assert "ERROR" not in buf.getvalue()
+
+
+def test_local_and_remote_events_merge_with_correct_dedupe(ship_collected_fixture, tmp_path):
+    fixture = copy.deepcopy(ship_collected_fixture)
+    dest_shared = "/srv/jellyfin/media/movies/Dummy Shared (2026)/Dummy Shared (2026).mkv"
+    dest_remote_only = "/srv/jellyfin/media/movies/Dummy RemoteOnly (2026)/Dummy RemoteOnly (2026).mkv"
+    dest_local_only = "/srv/jellyfin/media/movies/Dummy LocalOnly (2026)/Dummy LocalOnly (2026).mkv"
+    for p, sz in ((dest_shared, 600000000), (dest_remote_only, 700000000), (dest_local_only, 800000000)):
+        fixture["find"]["library"].append(
+            {
+                "path": p,
+                "type": "f",
+                "size": sz,
+                "mtime": dock_state.parse_timestamp("2026-12-13T17:00:00Z"),
+            }
+        )
+
+    # Remote has an earlier ts for Shared (17:10) and a newer ts for Shared2, plus RemoteOnly
+    fixture["events"] = [
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:10:00Z",
+            "event": "promote",
+            "key": "Dummy.Shared.2026",
+            "item": "Dummy.Shared.2026",
+            "dest": dest_shared,
+            "size": 600000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:50:00Z",
+            "event": "promote",
+            "key": "Dummy.RemoteOnly.2026",
+            "item": "Dummy.RemoteOnly.2026",
+            "dest": dest_remote_only,
+            "size": 700000000,
+        },
+    ]
+
+    # Local has a later ts for Shared (17:42), an earlier ts for RemoteOnly (17:20), plus LocalOnly
+    local_events_file = tmp_path / "local-events.jsonl"
+    local_rows = [
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:42:00Z",
+            "event": "promote",
+            "key": "Dummy.Shared.2026",
+            "item": "Dummy.Shared.2026",
+            "dest": dest_shared,
+            "size": 600000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:20:00Z",
+            "event": "promote",
+            "key": "Dummy.RemoteOnly.2026",
+            "item": "Dummy.RemoteOnly.2026",
+            "dest": dest_remote_only,
+            "size": 700000000,
+        },
+        {
+            "v": 1,
+            "ts": "2026-12-13T17:35:00Z",
+            "event": "promote",
+            "key": "Dummy.LocalOnly.2026",
+            "item": "Dummy.LocalOnly.2026",
+            "dest": dest_local_only,
+            "size": 800000000,
+        },
+    ]
+    local_events_file.write_text("\n".join(json.dumps(r) for r in local_rows) + "\n", encoding="utf-8")
+
+    state = dock_state.reconcile(fixture, events=local_events_file, now=REF_NOW_ISO)
+    by_dest = {r["dest"]: r for r in state["promoted"] if r.get("dest") in (dest_shared, dest_remote_only, dest_local_only)}
+
+    assert len([r for r in state["promoted"] if r.get("dest") == dest_shared]) == 1
+    assert len([r for r in state["promoted"] if r.get("dest") == dest_remote_only]) == 1
+    assert len([r for r in state["promoted"] if r.get("dest") == dest_local_only]) == 1
+
+    # Dedupe on (key, event, dest) keeps the last ts regardless of whether it came from local or remote
+    assert by_dest[dest_shared]["promoted_at"] == "2026-12-13T17:42:00Z"
+    assert by_dest[dest_remote_only]["promoted_at"] == "2026-12-13T17:50:00Z"
+    assert by_dest[dest_local_only]["promoted_at"] == "2026-12-13T17:35:00Z"
+
+
+def test_secret_looking_field_in_event_is_stripped(ship_collected_fixture, tmp_path):
+    remote_ledger_file = tmp_path / "remote-events-with-secrets.jsonl"
+    raw_event = {
+        "v": 1,
+        "ts": "2026-12-13T17:30:00Z",
+        "event": "promote",
+        "key": "Dummy.SecretTest.2026",
+        "item": "Dummy.SecretTest.2026",
+        "dest": "/srv/jellyfin/media/movies/The Odyssey (2026)",
+        "size": 4200000000,
+        "auth_token": "LEAKED_TOKEN_VAL_1",
+        "jellyfin_apikey": "LEAKED_APIKEY_VAL_2",
+        "rpc_secret": "LEAKED_SECRET_VAL_3",
+        "user_password": "LEAKED_PASSWORD_VAL_4",
+        "nested": {
+            "X-Emby-Token": "LEAKED_NESTED_TOKEN_5",
+            "safe_field": "kept_value",
+        },
+    }
+    remote_ledger_file.write_text(json.dumps(raw_event) + "\n", encoding="utf-8")
+
+    # 1. Verify remote probe's load_jsonl strips secret keys before emitting JSON
+    script = dock_state.build_remote_probe_script(events_path=str(remote_ledger_file))
+    ns: dict[str, Any] = {}
+    exec(script.split("doc = {", 1)[0], ns)
+    probe_events = ns["load_jsonl"](str(remote_ledger_file))
+    assert len(probe_events) == 1
+    for forbidden_key in ("auth_token", "jellyfin_apikey", "rpc_secret", "user_password"):
+        assert forbidden_key not in probe_events[0]
+    assert "X-Emby-Token" not in probe_events[0]["nested"]
+    assert probe_events[0]["nested"]["safe_field"] == "kept_value"
+
+    # 2. Verify collect_remote and reconcile strip secret fields from both remote and local events
+    raw_payload = copy.deepcopy(ship_collected_fixture)
+    raw_payload["events"] = [raw_event]
+
+    def fake_runner(cmd, **_kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(raw_payload), stderr="")
+
+    empty_ssh_cfg = tmp_path / "empty_ssh_config"
+    empty_ssh_cfg.write_text("", encoding="utf-8")
+
+    collected = dock_state.collect_remote(runner=fake_runner, ssh_config_path=empty_ssh_cfg)
+    collected_json = json.dumps(collected)
+    for leaked in (
+        "LEAKED_TOKEN_VAL_1",
+        "LEAKED_APIKEY_VAL_2",
+        "LEAKED_SECRET_VAL_3",
+        "LEAKED_PASSWORD_VAL_4",
+        "LEAKED_NESTED_TOKEN_5",
+        "auth_token",
+        "jellyfin_apikey",
+        "rpc_secret",
+        "user_password",
+        "X-Emby-Token",
+    ):
+        assert leaked not in collected_json
+
+    state = dock_state.reconcile(collected, events=remote_ledger_file, now=REF_NOW_ISO)
+    state_json = json.dumps(state)
+    for leaked in (
+        "LEAKED_TOKEN_VAL_1",
+        "LEAKED_APIKEY_VAL_2",
+        "LEAKED_SECRET_VAL_3",
+        "LEAKED_PASSWORD_VAL_4",
+        "LEAKED_NESTED_TOKEN_5",
+    ):
+        assert leaked not in state_json
 
 
 # ── Live Smoke Test (skipped by default) ─────────────────────────────────────

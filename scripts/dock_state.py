@@ -44,6 +44,9 @@ DEFAULT_SSH_FALLBACK = "bouldersway@100.92.121.38"
 DEFAULT_DOCK_BASE = "http://127.0.0.1:9876"
 DEFAULT_LIBRARY_ROOT = "/srv/jellyfin/media"
 DEFAULT_DOWNLOADS_ROOT = "/srv/jellyfin/pirate-dock/downloads"
+DEFAULT_EVENTS_PATH = "~/.local/state/dock-events.jsonl"
+DEFAULT_EVENTS_REMOTE_PATH = DEFAULT_EVENTS_PATH
+DEFAULT_STATE_FILE_PATH = "~/.local/state/dock-autopromote.json"
 DEFAULT_TIMEOUT = 25
 DEFAULT_UNLEDGERED_SINCE_DAYS = 14
 
@@ -158,6 +161,8 @@ def encode_remote_probe_config(
     library_root: str = DEFAULT_LIBRARY_ROOT,
     downloads_root: str = DEFAULT_DOWNLOADS_ROOT,
     timeout: int = DEFAULT_TIMEOUT,
+    events_path: str = DEFAULT_EVENTS_PATH,
+    state_file_path: str = DEFAULT_STATE_FILE_PATH,
 ) -> str:
     """Encode the probe configuration as a single URL-safe base64 token."""
     raw = json.dumps(
@@ -166,6 +171,8 @@ def encode_remote_probe_config(
             "library_root": library_root,
             "downloads_root": downloads_root,
             "timeout": max(1, int(timeout)),
+            "events_path": events_path or DEFAULT_EVENTS_PATH,
+            "state_file_path": state_file_path or DEFAULT_STATE_FILE_PATH,
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -177,6 +184,8 @@ def build_remote_probe_script(
     library_root: str = DEFAULT_LIBRARY_ROOT,
     downloads_root: str = DEFAULT_DOWNLOADS_ROOT,
     timeout: int = DEFAULT_TIMEOUT,
+    events_path: str = DEFAULT_EVENTS_PATH,
+    state_file_path: str = DEFAULT_STATE_FILE_PATH,
 ) -> str:
     """Build the single-pass Python probe streamed over stdin to the remote ship."""
     cfg_b64 = encode_remote_probe_config(
@@ -184,10 +193,12 @@ def build_remote_probe_script(
         library_root=library_root,
         downloads_root=downloads_root,
         timeout=timeout,
+        events_path=events_path,
+        state_file_path=state_file_path,
     )
     return f"""import base64, json, os, re, subprocess, sys, urllib.request, urllib.error
 
-_CFG_B64 = sys.argv[1] if len(sys.argv) > 1 else "{cfg_b64}"
+_CFG_B64 = "{cfg_b64}"
 CFG = json.loads(base64.urlsafe_b64decode(_CFG_B64.encode("ascii")).decode("utf-8"))
 SECRET_RE = re.compile(r"secret|token|password|apikey", re.I)
 
@@ -197,7 +208,9 @@ def strip(v):
     if isinstance(v, list):
         return [strip(x) for x in v]
     if isinstance(v, str):
-        return re.sub(r"(--rpc-secret(?:=|\\s+))(\\S+)", r"\\1[REDACTED]", v, flags=re.I)
+        v = re.sub(r"(--rpc-secret(?:=|\\s+))(\\S+)", r"\\1[REDACTED]", v, flags=re.I)
+        v = re.sub(r"((?:secret|token|password|apikey)\\s*[:=]\\s*)(\\S+)", r"\\1[REDACTED]", v, flags=re.I)
+        return v
     return v
 
 def fetch(path):
@@ -294,6 +307,42 @@ def scan_empty_dirs(root):
                 pass
     return rows
 
+def load_jsonl(path_str):
+    if not path_str:
+        return []
+    p = os.path.expanduser(path_str)
+    if not os.path.isfile(p):
+        return []
+    rows = []
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        rows.append(strip(obj))
+                except Exception:
+                    continue
+    except OSError:
+        return []
+    return rows
+
+def load_json_dict(path_str):
+    if not path_str:
+        return {{}}
+    p = os.path.expanduser(path_str)
+    if not os.path.isfile(p):
+        return {{}}
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            obj = json.load(fh)
+            return strip(obj) if isinstance(obj, dict) else {{}}
+    except Exception:
+        return {{}}
+
 doc = {{
     "host": CFG.get("host"),
     "dock_base": CFG["dock_base"],
@@ -304,6 +353,8 @@ doc = {{
     "status_jobs": fetch("/downloads/status-jobs"),
     "downloads_list": fetch("/downloads/list"),
     "downloads_active": fetch("/downloads/active"),
+    "events": load_jsonl(CFG.get("events_path", "{DEFAULT_EVENTS_PATH}")),
+    "state_file": load_json_dict(CFG.get("state_file_path", "{DEFAULT_STATE_FILE_PATH}")),
     "find": {{
         "library": scan_find(CFG["library_root"], max_depth=None),
         "downloads": scan_find(CFG["downloads_root"], max_depth=None),
@@ -325,20 +376,29 @@ def collect_remote(
     timeout: int = DEFAULT_TIMEOUT,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     ssh_config_path: Path | str | None = None,
+    events_path: str | None = None,
+    events_remote: str | None = None,
+    state_file_path: str | None = None,
 ) -> dict[str, Any]:
     """Collect all endpoints and filesystem trees in a single remote SSH command."""
     target = resolve_ssh_target(host, ssh_config_path=ssh_config_path)
+    ev_path = events_remote or events_path or DEFAULT_EVENTS_REMOTE_PATH
+    st_path = state_file_path or DEFAULT_STATE_FILE_PATH
     cfg_b64 = encode_remote_probe_config(
         dock_base=dock_base,
         library_root=library_root,
         downloads_root=downloads_root,
         timeout=timeout,
+        events_path=ev_path,
+        state_file_path=st_path,
     )
     script = build_remote_probe_script(
         dock_base=dock_base,
         library_root=library_root,
         downloads_root=downloads_root,
         timeout=timeout,
+        events_path=ev_path,
+        state_file_path=st_path,
     )
     cmd = [
         "ssh",
@@ -374,6 +434,7 @@ def collect_remote(
                 "status_jobs": {"jobs": {}},
                 "downloads_list": {"downloads": []},
                 "downloads_active": {"processes": "none", "tracked_pids": [], "job_logs": []},
+                "events": [],
                 "find": {"library": [], "downloads": [], "empty_dirs": {"library": [], "downloads": []}},
             }
         )
@@ -393,6 +454,7 @@ def collect_remote(
                 "status_jobs": {"jobs": {}},
                 "downloads_list": {"downloads": []},
                 "downloads_active": {"processes": "none", "tracked_pids": [], "job_logs": []},
+                "events": [],
                 "find": {"library": [], "downloads": [], "empty_dirs": {"library": [], "downloads": []}},
             }
         )
@@ -415,6 +477,7 @@ def collect_remote(
                 "status_jobs": {"jobs": {}},
                 "downloads_list": {"downloads": []},
                 "downloads_active": {"processes": "none", "tracked_pids": [], "job_logs": []},
+                "events": [],
                 "find": {"library": [], "downloads": [], "empty_dirs": {"library": [], "downloads": []}},
             }
         )
@@ -424,6 +487,7 @@ def collect_remote(
     parsed.setdefault("dock_base", dock_base)
     parsed.setdefault("library_root", library_root)
     parsed.setdefault("downloads_root", downloads_root)
+    parsed["events"] = load_events_ledger(parsed.get("events"))
     return strip_secrets(parsed)
 
 
@@ -432,7 +496,7 @@ def load_events_ledger(events_source: Path | str | Iterable[str | Mapping[str, A
     if events_source is None:
         return []
     if isinstance(events_source, (str, Path)):
-        path = Path(events_source)
+        path = Path(str(events_source)).expanduser()
         if not path.is_file():
             return []
         try:
@@ -465,6 +529,41 @@ def load_events_ledger(events_source: Path | str | Iterable[str | Mapping[str, A
                     out.append(strip_secrets(obj))
             except json.JSONDecodeError:
                 continue
+    return out
+
+
+def load_state_file(state_source: Path | str | Mapping[str, Any] | Iterable[str] | None) -> dict[str, dict[str, Any]]:
+    """Load an optional dock-autopromote.json state file or mapping (returns {} if absent)."""
+    if state_source is None:
+        return {}
+    raw_map: Mapping[str, Any] | None = None
+    if isinstance(state_source, (str, Path)):
+        path = Path(str(state_source)).expanduser()
+        if not path.is_file():
+            return {}
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, Mapping):
+                raw_map = strip_secrets(obj)
+        except Exception:
+            return {}
+    elif isinstance(state_source, Mapping):
+        raw_map = strip_secrets(dict(state_source))
+    elif isinstance(state_source, Iterable):
+        out_iter: dict[str, dict[str, Any]] = {}
+        for k in state_source:
+            ks = str(k or "").strip()
+            if ks:
+                out_iter[ks] = {}
+        return out_iter
+    if not raw_map:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in raw_map.items():
+        ks = str(k or "").strip()
+        if not ks:
+            continue
+        out[ks] = dict(v) if isinstance(v, Mapping) else {"stage": str(v)}
     return out
 
 
@@ -525,7 +624,7 @@ def _event_name_and_size(ev: Mapping[str, Any]) -> tuple[str, int | None]:
                 exp_size = None
     name = (
         exp_name
-        or str(ev.get("name") or ev.get("item") or ev.get("title") or "").strip()
+        or str(ev.get("name") or ev.get("item") or ev.get("key") or ev.get("title") or ev.get("release") or "").strip()
     )
     if exp_size is None:
         for k in ("expected_size", "size", "bytes"):
@@ -536,6 +635,120 @@ def _event_name_and_size(ev: Mapping[str, Any]) -> tuple[str, int | None]:
                 except (TypeError, ValueError):
                     pass
     return name, exp_size
+
+
+def _event_key(ev: Mapping[str, Any]) -> str:
+    for k in ("key", "history_id", "item_id", "name", "item", "title", "release"):
+        val = ev.get(k)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    expected = ev.get("expected")
+    if isinstance(expected, Mapping) and expected.get("name"):
+        return str(expected["name"]).strip()
+    return ""
+
+
+def _expand_promote_dests(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Normalize promote/promoted events so each destination is a single string path."""
+    etype = _event_type(ev)
+    base = dict(ev)
+    if etype not in ("promote", "promoted"):
+        if isinstance(base.get("dest"), str):
+            base["dest"] = base["dest"].strip().rstrip("/") or None
+        return [base]
+
+    dest_raw = base.get("dest")
+    if dest_raw is None and isinstance(base.get("promoted"), Mapping):
+        dest_raw = base["promoted"].get("dest")
+
+    if isinstance(dest_raw, Mapping):
+        d_path = str(dest_raw.get("dest") or dest_raw.get("path") or "").strip().rstrip("/") or None
+        rec = dict(base)
+        rec["dest"] = d_path
+        for sz_k in ("size", "bytes", "expected_size"):
+            if dest_raw.get(sz_k) is not None and rec.get("size") is None:
+                rec["size"] = dest_raw[sz_k]
+                break
+        return [rec]
+
+    if isinstance(dest_raw, Sequence) and not isinstance(dest_raw, (str, bytes)):
+        items = list(dest_raw)
+        if not items:
+            rec = dict(base)
+            rec["dest"] = None
+            return [rec]
+        expanded: list[dict[str, Any]] = []
+        for entry in items:
+            rec = dict(base)
+            if isinstance(entry, Mapping):
+                d_path = str(entry.get("dest") or entry.get("path") or "").strip().rstrip("/") or None
+                rec["dest"] = d_path
+                for sz_k in ("size", "bytes", "expected_size"):
+                    if entry.get(sz_k) is not None:
+                        rec["size"] = entry[sz_k]
+                        break
+            else:
+                rec["dest"] = str(entry or "").strip().rstrip("/") or None
+            expanded.append(rec)
+        return expanded
+
+    if isinstance(dest_raw, str):
+        base["dest"] = dest_raw.strip().rstrip("/") or None
+    return [base]
+
+
+def dedupe_ledger_rows(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Dedupe ledger rows on (key, event, dest) keeping the last ts.
+
+    Preserves distinct episodes separated by a purge event for lifecycle restarts.
+    """
+    expanded: list[tuple[float, int, dict[str, Any]]] = []
+    seq = 0
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        for norm in _expand_promote_dests(ev):
+            ts = _event_ts(norm)
+            expanded.append((ts if ts is not None else float(seq), seq, norm))
+            seq += 1
+    expanded.sort(key=lambda item: (item[0], item[1]))
+
+    episode_by_key: dict[str, int] = {}
+    chosen: dict[tuple[Any, ...], tuple[float, int, dict[str, Any]]] = {}
+
+    for sort_ts, idx, ev in expanded:
+        key = _event_key(ev)
+        etype = _event_type(ev)
+        dest_val = ev.get("dest")
+        dest_str = str(dest_val).strip().rstrip("/") if isinstance(dest_val, str) and dest_val.strip() else ""
+        ep_num = episode_by_key.get(key, 0)
+        if etype in ("purge", "purged"):
+            dedupe_k: tuple[Any, ...] = (key, ep_num, "purge", dest_str)
+            episode_by_key[key] = ep_num + 1
+        elif etype in ("promote", "promoted"):
+            dedupe_k = (key, "promote", dest_str)
+        elif etype in ("start", "started", "restart", "restarted", "pause", "paused"):
+            dedupe_k = (key, ep_num, etype, dest_str)
+        else:
+            dedupe_k = (key, etype, dest_str)
+        chosen[dedupe_k] = (sort_ts, idx, ev)
+
+    ordered = sorted(chosen.values(), key=lambda item: (item[0], item[1]))
+    return [item[2] for item in ordered]
+
+
+dedupe_events = dedupe_ledger_rows
+
+
+def merge_events_ledgers(
+    *sources: Path | str | Iterable[str | Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Load, strip secrets from, merge, and dedupe multiple ledger sources on (key, event, dest) keeping the last ts."""
+    combined: list[dict[str, Any]] = []
+    for src in sources:
+        if src is not None:
+            combined.extend(load_events_ledger(src))
+    return dedupe_ledger_rows(combined)
 
 
 def _analyze_downloads_tree(
@@ -764,14 +977,16 @@ def _reconcile_event_histories(
 ) -> dict[str, dict[str, Any]]:
     """Group ledger events into per-item histories in chronological order.
 
-    Supports lifecycle transitions:
-    start -> paused -> restarted -> purged -> restarted -> complete -> verified -> promoted.
+    Deduplicates rows on (key, event, dest) keeping the last ts, treats missing
+    gate events on repeat passes as normal, and supports lifecycle transitions:
+    start/request -> paused -> restarted -> purged -> restarted -> complete/landed -> verified -> promoted -> retire.
     """
     histories: dict[str, dict[str, Any]] = {}
     name_to_key: dict[str, str] = {}
 
+    deduped = dedupe_ledger_rows(events)
     indexed_events: list[tuple[float, int, Mapping[str, Any]]] = []
-    for idx, ev in enumerate(events):
+    for idx, ev in enumerate(deduped):
         ts = _event_ts(ev)
         indexed_events.append((ts if ts is not None else float(idx), idx, ev))
     indexed_events.sort(key=lambda item: (item[0], item[1]))
@@ -780,7 +995,7 @@ def _reconcile_event_histories(
         etype = _event_type(ev)
         ts = _event_ts(ev)
         ev_name, ev_size = _event_name_and_size(ev)
-        ev_id = str(ev.get("history_id") or ev.get("item_id") or "").strip()
+        ev_id = str(ev.get("history_id") or ev.get("item_id") or ev.get("key") or "").strip()
 
         key = ""
         if ev_id and ev_id in histories:
@@ -813,12 +1028,19 @@ def _reconcile_event_histories(
                 "verified_at": None,
                 "promote_events": [],
                 "completed_event": None,
+                "gate_events": [],
+                "scan_events": [],
+                "last_scan": None,
+                "retired": False,
+                "retired_at": None,
             },
         )
         if ev_name:
             hist["name"] = ev_name
             name_to_key[ev_name] = key
-        if ev_size is not None:
+        if ev_id:
+            name_to_key[ev_id] = key
+        if ev_size is not None and (hist["expected_size"] is None or etype in ("start", "started", "restart", "restarted", "request", "landed", "complete", "completed")):
             hist["expected_size"] = ev_size
 
         step = {
@@ -834,7 +1056,7 @@ def _reconcile_event_histories(
         hist["last_event_type"] = etype
         hist["last_event_at"] = ts
 
-        if etype in ("start", "started", "restart", "restarted"):
+        if etype in ("start", "started", "restart", "restarted", "request"):
             if hist["first_started_at"] is None:
                 hist["first_started_at"] = ts
             hist["last_started_at"] = ts
@@ -876,16 +1098,27 @@ def _reconcile_event_histories(
                         "outcome": "lost",
                     }
                 )
-        elif etype in ("complete", "completed"):
+        elif etype in ("complete", "completed", "landed"):
             hist["completed_event"] = step
             if hist["episodes"]:
                 hist["episodes"][-1]["events"].append(step)
                 hist["episodes"][-1]["outcome"] = "complete"
-        elif etype in ("verify", "verified", "cmp") or "cmp" in ev or "verdicts" in ev or "files" in ev and etype == "verified":
+        elif etype == "gate":
+            gate_step = dict(step)
+            gate_step["stage"] = ev.get("stage")
+            gate_step["verdict"] = ev.get("verdict")
+            gate_step["detail"] = ev.get("detail")
+            hist["gate_events"].append(gate_step)
+            if hist["episodes"]:
+                hist["episodes"][-1]["events"].append(gate_step)
+        elif etype in ("verify", "verified", "cmp") or "cmp" in ev or "verdicts" in ev or "files" in ev and etype in ("verify", "verified"):
             verdicts = _extract_cmp_verdicts(ev)
             if verdicts:
                 hist["cmp_verdicts"] = verdicts
                 hist["verified"] = all(v.get("ok") for v in verdicts)
+                hist["verified_at"] = ts
+            elif str(ev.get("verdict") or "").strip().lower() in ("pass", "ok", "true"):
+                hist["verified"] = True
                 hist["verified_at"] = ts
             if hist["episodes"]:
                 hist["episodes"][-1]["events"].append(step)
@@ -895,6 +1128,23 @@ def _reconcile_event_histories(
                 hist["episodes"][-1]["events"].append(step)
                 hist["episodes"][-1]["closed"] = True
                 hist["episodes"][-1]["outcome"] = "promoted"
+        elif etype in ("scan_requested", "scan_done", "scan"):
+            scan_step = dict(step)
+            for sk in ("indexed", "evidence", "seconds", "http_status", "target", "noop"):
+                if sk in ev:
+                    scan_step[sk] = ev.get(sk)
+            hist["scan_events"].append(scan_step)
+            if etype in ("scan_done", "scan"):
+                hist["last_scan"] = scan_step
+            if hist["episodes"]:
+                hist["episodes"][-1]["events"].append(scan_step)
+        elif etype in ("retire", "retired"):
+            hist["retired"] = True
+            hist["retired_at"] = ts
+            if hist["episodes"]:
+                hist["episodes"][-1]["events"].append(step)
+                if not hist["episodes"][-1].get("outcome"):
+                    hist["episodes"][-1]["outcome"] = "retired"
 
         # An event may carry cmp verdicts alongside another type (e.g. event="verified" or "complete")
         if etype not in ("verify", "verified", "cmp") and ("cmp" in ev or "cmp_verdicts" in ev):
@@ -961,33 +1211,36 @@ def _evaluate_promotion(
     Match by recorded path, never by name: promotes rename into Title (Year)/.
     If no dest is recorded, render 'unknown', never 'not promoted'."""
     name = (
-        str(promote_ev.get("name") or promote_ev.get("item") or "")
-        or (str(hist.get("name") or "") if hist else "")
+        str(promote_ev.get("name") or promote_ev.get("item") or promote_ev.get("key") or "")
+        or (str(hist.get("name") or hist.get("key") or "") if hist else "")
     )
+    key_val = str(promote_ev.get("key") or (hist.get("key") if hist else "") or name)
     ts = _event_ts(promote_ev)
     dest_raw = promote_ev.get("dest")
     if dest_raw is None and isinstance(promote_ev.get("promoted"), Mapping):
         dest_raw = promote_ev["promoted"].get("dest")
 
-    expected_size: int | None = None
+    explicit_promote_size: int | None = None
     for k in ("size", "bytes", "expected_size"):
         if promote_ev.get(k) is not None:
             try:
-                expected_size = int(promote_ev[k])
+                explicit_promote_size = int(promote_ev[k])
                 break
             except (TypeError, ValueError):
                 pass
-    if expected_size is None and isinstance(promote_ev.get("expected"), Mapping):
+    if explicit_promote_size is None and isinstance(promote_ev.get("expected"), Mapping):
         try:
-            expected_size = int(promote_ev["expected"].get("size"))
+            explicit_promote_size = int(promote_ev["expected"].get("size"))
         except (TypeError, ValueError):
-            expected_size = None
+            explicit_promote_size = None
+    expected_size = explicit_promote_size
     if expected_size is None and hist is not None and hist.get("expected_size") is not None:
         expected_size = int(hist["expected_size"])
 
     if dest_raw is None or (isinstance(dest_raw, str) and not dest_raw.strip()):
         return {
             "kind": "ledgered",
+            "key": key_val,
             "name": name,
             "state": "unknown",
             "display_state": "unknown",
@@ -1005,6 +1258,7 @@ def _evaluate_promotion(
     if disk_entry is None:
         return {
             "kind": "ledgered",
+            "key": key_val,
             "name": name,
             "state": "missing",
             "display_state": "missing",
@@ -1025,29 +1279,63 @@ def _evaluate_promotion(
             and str(r.get("type") or "") == "f"
             and str(r.get("path") or "").startswith(prefix)
         ]
-        actual_size = sum(child_files) if child_files else int(disk_entry.get("size") or 0)
+        media_child_files = [
+            int(r.get("size") or 0)
+            for r in all_library_rows
+            if isinstance(r, Mapping)
+            and str(r.get("type") or "") == "f"
+            and str(r.get("path") or "").startswith(prefix)
+            and _is_media_file(str(r.get("path") or ""))
+        ]
+        if expected_size is not None and media_child_files and sum(media_child_files) == expected_size:
+            actual_size = sum(media_child_files)
+        else:
+            actual_size = sum(child_files) if child_files else int(disk_entry.get("size") or 0)
     else:
         actual_size = int(disk_entry.get("size") or 0)
 
-    if expected_size is not None and actual_size == expected_size:
+    if explicit_promote_size is not None:
+        state = "promoted" if actual_size == explicit_promote_size else "size_mismatch"
+    elif expected_size is not None and actual_size == expected_size:
         state = "promoted"
-    elif expected_size is None and actual_size > 0:
+    elif actual_size > 0:
         state = "promoted"
     else:
         state = "size_mismatch"
 
     return {
         "kind": "ledgered",
+        "key": key_val,
         "name": name,
         "state": state,
         "display_state": state,
         "dest": dest_path,
-        "expected_size": expected_size,
+        "expected_size": expected_size if explicit_promote_size is not None or actual_size == expected_size else actual_size,
         "actual_size": actual_size,
         "promoted_at": format_iso_utc(ts),
         "promoted_at_epoch": ts,
         "verified": bool(hist.get("verified")) if hist else False,
     }
+
+
+def _match_pre_ledger_key(
+    path_str: str,
+    pre_ledger_state: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    """Return matching state-file key if path_str corresponds to a pre-ledger state-file entry."""
+    if not pre_ledger_state:
+        return None
+    p_clean = path_str.rstrip("/")
+    base = os.path.basename(p_clean)
+    stem, _ = os.path.splitext(base)
+    parent_name = os.path.basename(os.path.dirname(p_clean))
+    for sf_key, sf_val in pre_ledger_state.items():
+        sf_dest = str(sf_val.get("dest") or "").strip().rstrip("/") if isinstance(sf_val, Mapping) else ""
+        if sf_dest and (p_clean == sf_dest or p_clean.startswith(sf_dest + "/")):
+            return sf_key
+        if sf_key in (p_clean, base, stem, parent_name):
+            return sf_key
+    return None
 
 
 def _collect_unledgered_library_rows(
@@ -1057,9 +1345,12 @@ def _collect_unledgered_library_rows(
     *,
     now_epoch: float,
     unledgered_since_days: float = DEFAULT_UNLEDGERED_SINCE_DAYS,
+    pre_ledger_state: Mapping[str, Mapping[str, Any]] | None = None,
+    matched_pre_ledger_keys: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Build 'unledgered' promoted rows for media files newer than the cutoff,
-    and count older unledgered media files."""
+    and count older unledgered media files. State-file keys with no events at all
+    are labelled 'pre-ledger, no events' instead of unledgered."""
     root_clean = library_root.rstrip("/")
     covered_exact: set[str] = set()
     covered_prefixes: list[str] = []
@@ -1071,6 +1362,7 @@ def _collect_unledgered_library_rows(
 
     cutoff_seconds = max(0.0, float(unledgered_since_days)) * 86400.0
     cutoff_epoch = now_epoch - cutoff_seconds
+    pre_map = pre_ledger_state or {}
 
     out: list[dict[str, Any]] = []
     older_count = 0
@@ -1094,6 +1386,33 @@ def _collect_unledgered_library_rows(
             mt = float(raw.get("mtime") or 0.0)
         except (TypeError, ValueError):
             mt = 0.0
+
+        matched_sf_key = _match_pre_ledger_key(p, pre_map)
+        if matched_sf_key is not None:
+            if matched_pre_ledger_keys is not None:
+                matched_pre_ledger_keys.add(matched_sf_key)
+            if mt < cutoff_epoch:
+                older_count += 1
+                continue
+            base = os.path.basename(p)
+            out.append(
+                {
+                    "kind": "pre-ledger",
+                    "key": matched_sf_key,
+                    "name": base,
+                    "state": "pre-ledger, no events",
+                    "display_state": "pre-ledger, no events",
+                    "dest": p,
+                    "expected_size": None,
+                    "actual_size": sz,
+                    "promoted_at": format_iso_utc(mt),
+                    "promoted_at_epoch": mt,
+                    "verified": False,
+                    "provenance": "pre-ledger, no events",
+                }
+            )
+            continue
+
         if mt < cutoff_epoch:
             older_count += 1
             continue
@@ -1287,6 +1606,7 @@ def reconcile(
     *,
     now: float | int | str | datetime,
     unledgered_since_days: float = DEFAULT_UNLEDGERED_SINCE_DAYS,
+    state_file: Path | str | Mapping[str, Any] | Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Pure reconciler over collected data, optional events ledger, and injected ``now``.
 
@@ -1297,7 +1617,16 @@ def reconcile(
         raise ValueError(f"Invalid injected now timestamp: {now!r}")
 
     clean_collected = strip_secrets(dict(collected))
-    ledger = load_events_ledger(events)
+    remote_events = load_events_ledger(clean_collected.get("events"))
+    local_events = load_events_ledger(events)
+    ledger = dedupe_ledger_rows([*remote_events, *local_events])
+
+    raw_state_source = (
+        state_file
+        if state_file is not None
+        else (clean_collected.get("state_file") if "state_file" in clean_collected else clean_collected.get("autopromote_state"))
+    )
+    autopromote_state = load_state_file(raw_state_source)
 
     host = str(clean_collected.get("host") or DEFAULT_HOST)
     dock_base = str(clean_collected.get("dock_base") or DEFAULT_DOCK_BASE)
@@ -1357,9 +1686,30 @@ def reconcile(
     # ── Index ledger event histories ─────────────────────────────
     histories = _reconcile_event_histories(ledger)
     start_events_by_name: dict[str, dict[str, Any]] = {}
-    for hist in histories.values():
+    ledger_known_keys: set[str] = set()
+    for hist_k, hist in histories.items():
+        ledger_known_keys.add(hist_k)
+        if hist.get("name"):
+            ledger_known_keys.add(str(hist["name"]))
         if hist["starts"]:
             start_events_by_name[hist["name"]] = hist
+            start_events_by_name[hist_k] = hist
+    for ev in ledger:
+        if not isinstance(ev, Mapping):
+            continue
+        for k_field in ("key", "item", "name", "release", "history_id", "item_id"):
+            val = ev.get(k_field)
+            if val is not None and str(val).strip():
+                s_val = str(val).strip()
+                ledger_known_keys.add(s_val)
+                ledger_known_keys.add(os.path.basename(s_val.rstrip("/")))
+
+    pre_ledger_state: dict[str, dict[str, Any]] = {}
+    for sf_key, sf_val in autopromote_state.items():
+        sf_base = os.path.basename(sf_key.rstrip("/"))
+        if sf_key not in ledger_known_keys and sf_base not in ledger_known_keys:
+            pre_ledger_state[sf_key] = sf_val
+    matched_pre_ledger_keys: set[str] = set()
 
     # ── Index /queue jobs ────────────────────────────────────────
     queue_doc = clean_collected.get("queue") if isinstance(clean_collected.get("queue"), Mapping) else {}
@@ -1563,6 +1913,8 @@ def reconcile(
                     }
                 )
                 current_outcome = "verified"
+            elif hist.get("retired"):
+                current_outcome = "retired"
             elif has_start and not in_queue:
                 # Rule 4: a start event with no queue job, no payload on disk and no promote event.
                 # A start event younger than 10 minutes is starting, not lost (unless explicitly purged).
@@ -1641,21 +1993,24 @@ def reconcile(
         payload_bytes = int(disk_item.get("payload_bytes") or 0)
 
         if not has_control and not in_queue:
+            is_pre_ledger = item_name in pre_ledger_state
+            if is_pre_ledger:
+                matched_pre_ledger_keys.add(item_name)
             # Rule 3: complete_unverified: no control file and not in the queue,
             # but no matching start event. Never call this complete on its own;
-            # label it "complete (unverified)".
+            # label it "complete (unverified)" (or "pre-ledger, no events" if in state file).
             finished_rows.append(
                 {
                     "name": item_name,
-                    "state": "complete_unverified",
-                    "display_state": "complete (unverified)",
+                    "state": "pre-ledger, no events" if is_pre_ledger else "complete_unverified",
+                    "display_state": "pre-ledger, no events" if is_pre_ledger else "complete (unverified)",
                     "verified": False,
                     "cmp_verdicts": [],
                     "size_bytes": payload_bytes,
                     "expected_size": None,
                     "started_at": None,
                     "completed_at": format_iso_utc(disk_item.get("mtime")),
-                    "trust_source": "disk",
+                    "trust_source": "state_file" if is_pre_ledger else "disk",
                 }
             )
         elif has_control and not in_queue:
@@ -1695,8 +2050,49 @@ def reconcile(
         ledgered_dests=recorded_dests,
         now_epoch=now_epoch,
         unledgered_since_days=unledgered_since_days,
+        pre_ledger_state=pre_ledger_state,
+        matched_pre_ledger_keys=matched_pre_ledger_keys,
     )
     promoted_rows.extend(unledgered_rows)
+
+    # ── Add remaining state-file keys with no events at all ──────
+    for sf_key in sorted(pre_ledger_state.keys()):
+        if sf_key in matched_pre_ledger_keys or sf_key in inflight_item_names:
+            continue
+        sf_val = pre_ledger_state[sf_key]
+        at_ts = parse_timestamp(sf_val.get("at") or sf_val.get("promoted_at") or sf_val.get("mtime"))
+        dest_val = str(sf_val.get("dest") or "").strip().rstrip("/") or None
+        sz_raw = sf_val.get("size") if sf_val.get("size") is not None else sf_val.get("bytes")
+        sz_val = int(sz_raw) if isinstance(sz_raw, (int, float)) else None
+        promoted_rows.append(
+            {
+                "kind": "pre-ledger",
+                "key": sf_key,
+                "name": sf_key,
+                "state": "pre-ledger, no events",
+                "display_state": "pre-ledger, no events",
+                "dest": dest_val,
+                "expected_size": sz_val,
+                "actual_size": sz_val,
+                "promoted_at": format_iso_utc(at_ts),
+                "promoted_at_epoch": at_ts,
+                "verified": False,
+                "provenance": "pre-ledger, no events",
+            }
+        )
+        history_summaries.append(
+            {
+                "name": sf_key,
+                "expected_size": sz_val,
+                "first_started_at": None,
+                "last_started_at": None,
+                "outcome": "pre-ledger, no events",
+                "verified": False,
+                "cmp_verdicts": [],
+                "episodes": [],
+                "timeline": [],
+            }
+        )
 
     # ── Rule 7: dead_weight ──────────────────────────────────────
     dead_weight = _compute_dead_weight(

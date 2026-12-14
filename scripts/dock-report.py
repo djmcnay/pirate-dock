@@ -385,7 +385,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--events",
         default=None,
         metavar="FILE",
-        help="Optional JSONL events ledger path (read-only)",
+        help="Optional local JSONL events ledger path to merge with remote events",
+    )
+    parser.add_argument(
+        "--events-remote",
+        default=dock_state.DEFAULT_EVENTS_REMOTE_PATH,
+        metavar="PATH",
+        help=f"Remote JSONL events ledger path on host (default: {dock_state.DEFAULT_EVENTS_REMOTE_PATH})",
     )
     parser.add_argument(
         "--now",
@@ -446,13 +452,30 @@ def main(
     if now_ts is None:
         parser.error(f"Invalid --now timestamp: {args.now!r}")
 
-    collected = collector(
-        host=args.host,
-        dock_base=args.dock_base,
-        library_root=args.library_root,
-        downloads_root=args.downloads_root,
-        timeout=args.timeout,
-    )
+    collect_kwargs: dict[str, Any] = {
+        "host": args.host,
+        "dock_base": args.dock_base,
+        "library_root": args.library_root,
+        "downloads_root": args.downloads_root,
+        "timeout": args.timeout,
+    }
+    if collector is dock_state.collect_remote:
+        collect_kwargs["events_remote"] = args.events_remote
+        collect_kwargs["events_path"] = args.events_remote
+    else:
+        import inspect
+
+        try:
+            sig = inspect.signature(collector)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "events_remote" in params or accepts_var_kw:
+                collect_kwargs["events_remote"] = args.events_remote
+            if "events_path" in params:
+                collect_kwargs["events_path"] = args.events_remote
+        except (TypeError, ValueError):
+            pass
+    collected = collector(**collect_kwargs)
     state = dock_state.reconcile(
         collected,
         events=args.events,

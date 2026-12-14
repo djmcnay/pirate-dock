@@ -11,6 +11,7 @@ All traffic routes through NordVPN.
 """
 
 import os
+import sys
 import json
 import asyncio
 import subprocess
@@ -26,6 +27,14 @@ from urllib.parse import quote, unquote_plus
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 import httpx
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    import dock_events
+except ImportError:
+    dock_events = None
 
 # Browser fallback — CDP-driven, connects to persistent Chromium
 try:
@@ -116,6 +125,10 @@ class TorrentMagnetRequest(BaseModel):
     # so there is no post-download seeding at all.
     upload_limit: str = "1M"
     download_limit: str = "0"  # 0 = unlimited (downloads should be fast)
+    source: str | None = None
+    release: str | None = None
+    requested_by: str | None = None
+    expected: dict | None = None
 
 class JackettSearchRequest(BaseModel):
     query: str
@@ -894,16 +907,43 @@ async def download_magnet(req: TorrentMagnetRequest):
         stderr=subprocess.STDOUT,
     )
     DOWNLOAD_PROCESSES[r.pid] = r
+    job_id = uuid.uuid4().hex
+    meta = dock_events.extract_magnet_metadata(magnet) if dock_events else {"infohash": None, "dn": None}
+    infohash = meta.get("infohash")
+    dn = meta.get("dn")
+    release = getattr(req, "release", None) or optional_name or dn
+    exp = getattr(req, "expected", None)
+    exp_name = exp.get("name") if isinstance(exp, dict) else None
+    key_name = os.path.basename(str(optional_name or exp_name or release or infohash or job_id))
+    expected_val = exp if isinstance(exp, dict) else {"name": key_name, "size": None}
+
     jobs = _load_torrent_status_jobs()
     jobs[str(rpc_port)] = {
-        "job_id": uuid.uuid4().hex,
+        "job_id": job_id,
         "pid": r.pid,
         "started_at": started_at,
         "rpc_port": rpc_port,
         "log_file": str(job_log),
         "optional_name": optional_name,
+        "infohash": infohash,
+        "key": key_name,
     }
     _save_torrent_status_jobs(jobs)
+
+    if dock_events is not None:
+        dock_events.emit(
+            "request",
+            key=key_name,
+            item=key_name,
+            job_id=job_id,
+            infohash=infohash,
+            actor=f"server.py:{os.getpid()}",
+            source=getattr(req, "source", None) or "magnet",
+            release=release or key_name,
+            optional_name=optional_name,
+            requested_by=getattr(req, "requested_by", None) or "api",
+            expected=expected_val,
+        )
 
     return {
         "status": "started",
